@@ -226,7 +226,7 @@ def create_backend_client(api_key: Optional[str], get_zep_client: Any) -> Any:
     `get_zep_client` 由调用方传入，保持各模块原有的 monkeypatch 注入点有效。
     """
 
-    backend = (Config.GRAPH_BACKEND or "zep").strip().lower()
+    backend = (Config.GRAPH_BACKEND or "local").strip().lower()
     if backend == "zep":
         key = api_key or Config.ZEP_API_KEY
         if not key:
@@ -252,7 +252,7 @@ def graph_store_for(
 ) -> GraphStore:
     """按 `Config.GRAPH_BACKEND` 返回 GraphStore（zep / local）。"""
 
-    name = (backend or Config.GRAPH_BACKEND or "zep").strip().lower()
+    name = (backend or Config.GRAPH_BACKEND or "local").strip().lower()
     if name == "zep":
         return ZepGraphStore(client)
     if name == "local":
@@ -260,7 +260,7 @@ def graph_store_for(
 
         path = str(db_path or Config.GRAPH_DB_PATH)
         store = _LOCAL_STORES.get(path)
-        if store is None:
+        if store is None or getattr(store, "_closed", False):
             store = LocalGraphStore(path)
             _LOCAL_STORES[path] = store
         return store

@@ -152,8 +152,11 @@ add_episode(...) ──► INSERT episodes(processed=0) ──► _enqueue("epis
                                           └─ UPDATE episodes SET processed=1
 ```
 
-- `_extract` 提示由 `_build_extract_prompt(ontology, text)` 生成，输出 JSON（`entities` / `edges`），`temperature=0.1`、`max_tokens=2000`。
+- `_extract` 提示由 `_build_extract_prompt(ontology, text)` 生成，输出 JSON（`entities` / `edges`），`temperature=0.1`、`max_tokens=2000`；请求失败按 `EXTRACT_MAX_ATTEMPTS`（3）与 `EXTRACT_RETRY_BACKOFF_SECONDS`（1.0s 递增）重试，注入的 extractor 不重试。
+- 抽取失败或结果不是 JSON 对象时：episode 保持 `processed=0`，并在内存里打 `extraction_failed` / `extraction_error` 标记（`get_episode` 返回），`ZepGraphMemoryUpdater` 的写回 drain 看到标记立刻抛错而不是等满 ingest 超时；`batch_items.error` 记录原因。
 - `_merge_extraction` 的归并用 `nodes_identity` / `edges_identity` 唯一索引：同类型同名节点合并（新 summary 更长且未被包含时以「；」追加、attributes 合并），同源同目标同名边合并（新 fact 不重复时以「；」追加、`valid_at` 更新）。
+- 抽取结果做类型归一：只接受字符串字段（非字符串按空处理）；设置了本体时，实体类型不在 `entity_types` 里归为 `Entity`，关系类型不在 `edge_types` 里归为 `RELATED_TO`。
+- 写入前校验图谱仍存在：图谱已删除时丢弃本次抽取结果（不会给已删图谱留下孤儿节点）。
 - 注入点（测试/自定义）：`LocalGraphStore(db_path, llm_client=..., extractor=..., embedder=..., reranker=...)`；注入的 callable 优先于配置。
 - `wait_idle(timeout)`：等队列与在途任务清空（测试与验收脚本用它替代 sleep）。
 
@@ -162,7 +165,9 @@ add_episode(...) ──► INSERT episodes(processed=0) ──► _enqueue("epis
 `create_batch`（状态 `draft`）→ `add_batch_items`（逐条建 episode 并入队，状态 `pending`）→ `process_batch`（异步入队 `"batch"`）→ `_process_batch` 顺序处理每个 item，写回 `batch_items.status`，汇总 `batches.status`：
 
 - 全部成功 → `succeeded`；部分失败 → `partial`；全部失败 → `failed`（`TERMINAL_BATCH_STATES = {"succeeded","partial","failed"}`）。
+- 每个 item 单独 try/except：单条异常只把该条标 `failed`（`error` 写原因），不会让整个 batch 停在 `processing`。
 - `get_batch` 返回 `progress.percent_complete` / `progress.succeeded_items`，与 Zep 的 batch 形状对齐，`graph_builder._wait_for_batch` 无需分支。
+- `list_batches(limit, cursor)` 支持 `cursor` 分页（`OFFSET`，按 `created_at DESC, batch_id DESC` 排序，`next_cursor` 满页时给下一页偏移）。
 
 ### 4.4 检索：三路召回 → RRF → 可选精排
 
@@ -183,26 +188,27 @@ _ranked_uuids(kind, graph_id, text, limit, reranker)
 |---|---|
 | ① FTS5 | 查询按空白切成词，≥3 字符的词进 `MATCH`（trigram 要求 ≥3 字符）；`ORDER BY bm25(...)` |
 | ② LIKE | FTS 无结果或抛 `OperationalError` 时，用首个词 `LIKE %term%` 兜底 |
-| ③ 名字兜底 | 长自然语言查询（如「关于X的所有信息、活动、事件、关系和背景」）FTS/LIKE 全空时，找**名字出现在查询文本里**的节点（长的优先），查边时返回这些节点的关联边（`_mention_fallback`） |
+| ③ 名字兜底 | 长自然语言查询（如「关于X的所有信息、活动、事件、关系和背景」）FTS/LIKE 全空时，找**名字出现在查询文本里**的节点（长的优先），查边时返回这些节点的关联边（`_mention_fallback`）；单字名与通用词（`MENTION_FALLBACK_GENERIC_NAMES`，如「公司」「平台」）不参与匹配 |
 | ④ 向量 | `EMBEDDING_MODEL` 配置或注入 embedder 时启用；向量表按 `model` 关联，切模型后旧向量自动忽略；余弦 `> 0.0` 才保留，按相似度降序取 `pool` |
-| ⑤ 精排 | 候选池 `max(limit*3, 20)` → `POST {RERANK_BASE_URL}/rerank`，body `{model, query, documents}`，超时 30s，解析 `results[{index, relevance_score}]` 按 index 还原；条数不符或异常 → 回退 RRF |
+| ⑤ 精排 | 候选池 `max(limit*3, 20)` → `POST {RERANK_BASE_URL}/rerank`，body `{model, query, documents}`，超时 30s，解析 `results[{index, relevance_score}]` 按 index 还原；结果缺任何一条（`_rerank_scores_from_payload` 返回 `None`）、条数不符或异常 → 回退 RRF |
 
 `reranker` 参数尊重调用方意图：`zep_tools.search_graph` 传 `cross_encoder`（精排），`oasis_profile_generator` 传 `rrf`（不精排）。
 
-`embed_graph(graph_id)` 用于补齐/回填某图谱缺失的向量（返回写入条数）。
+`embed_graph(graph_id)` 用于补齐/回填某图谱缺失的向量，返回**实际写入**的向量条数（embedding 请求失败时为 0）；向量按 `EMBEDDING_BATCH_SIZE` 分批请求与写入，单批失败只跳过该批。
 
 ### 4.5 记忆写回
 
-模拟运行时 `ZepGraphMemoryUpdater` 把 agent 活动按批写入：local 后端下 `client=None`，`store` 为 `LocalGraphStore`，`add_episode(data=活动摘要, source_description="MiroFish simulation activity batch")` → 后台 worker 抽取 → 新实体/边并入图谱。实测一次 2 轮模拟写回 4 批 episode，节点/边随活动增长。
+模拟运行时 `ZepGraphMemoryUpdater` 把 agent 活动按批写入：local 后端下 `client=None`，`store` 为 `LocalGraphStore`，`add_episode(data=活动摘要, source_description="MiroFish simulation activity batch")` → 后台 worker 抽取 → 新实体/边并入图谱。实测一次 2 轮模拟写回 4 批 episode，节点/边随活动增长。drain 轮询 `get_episode(uuid).processed`，遇到 `extraction_failed` 立即抛错（不等待 ingest 超时）。
 
 ### 4.6 生命周期
 
 | 方法 | 行为 |
 |---|---|
-| `delete_graph(graph_id)` | 删除该图谱的 nodes/edges/episodes/batches/batch_items/向量/FTS 行与 `graphs` 行 |
-| `close()` | 关闭连接（脚本收尾用） |
+| `delete_graph(graph_id)` | 先删该图谱 episode 的 batch_items、再删 `metadata.graph_id` 命中的 batches，然后删 nodes/edges/episodes、孤儿 FTS/向量行与 `graphs` 行（顺序保证不会漏删） |
+| `close()` | 投递哨兵停掉 worker 线程并 `join`，再关闭连接；可重复调用，关闭后 `add_episode` / `create_batch` 等抛 `RuntimeError` |
 | `wait_idle(timeout)` | 等待后台任务清空 |
-| `embed_graph(graph_id)` | 回填向量 |
+| `embed_graph(graph_id)` | 回填向量（返回实际写入条数） |
+| `get_episode(uuid)` | `processed`；抽取永久失败时额外带 `extraction_failed` / `extraction_error` |
 
 ---
 
@@ -280,7 +286,8 @@ uv run --python 3.11 pytest -q
 | store 单例缓存 | `_LOCAL_STORES` 按 db_path 进程内缓存。多进程部署（gunicorn 多 worker）会各自持有连接 → 建议单 worker 或确保同一路径 + WAL；跨进程写入未做协调 |
 | embedding 批上限 | DashScope 兼容网关单次 ≤10 条；`EMBEDDING_BATCH_SIZE` 可调（OpenAI 可设大） |
 | rerank 形状 | 适配扁平 `{model, query, documents}`（如 `qwen3-rerank`）；`gte-rerank-v2` 的嵌套 `input.*` 未适配 |
-| 抽取吞吐 | 单 worker 串行调 LLM：建图耗时 ≈ chunk 数 × 单次 LLM 延迟（500 字/块） |
+| 抽取吞吐 | 单 worker 串行调 LLM：建图耗时 ≈ chunk 数 × 单次 LLM 延迟（500 字/块）；`graph_builder._wait_for_batch` 默认 600s 超时，超大文档（≈120+ chunk）可能撞超时 |
+| 名字兜底是启发式 | 只跳过单字名与固定通用词表；新领域通用词需要补进 `MENTION_FALLBACK_GENERIC_NAMES` |
 | 向量与模型 | 向量表按 `model` 关联；换 embedding 模型后旧向量被忽略，用 `embed_graph(graph_id)` 回填 |
 | 单平台模拟脚本 | `run_twitter_simulation.py` / `run_reddit_simulation.py` 不写 `actions.jsonl`，`SimulationRunner` 观察不到完成 → 用 `platform=parallel`（前端默认） |
 | 模拟收尾 | OASIS 脚本最后一轮后停在「等待命令」态，需 `POST /api/simulation/stop` 退出并完成写回 drain（与前端点停止一致） |
@@ -302,3 +309,4 @@ uv run --python 3.11 pytest -q
 | `adcdc54` | P6 | 默认后端切 `local` + 长查询名字兜底 |
 | `ac6b059` | P7 | 完整模拟验收脚本 + embedding 分批修复 |
 | — | P8 | 合入 `main` |
+| — | 审查修复 | 删图连带清 batches/batch_items、畸形抽取输出不卡 batch、抽取重试 + 失败标记快速失败、删图竞态、close 停 worker、embed_graph 返回实际写入数、embedding 分批容错、list_batches 分页、名字兜底过滤、未知类型归并、空后端回退 local、rerank 缺条目回退 RRF |

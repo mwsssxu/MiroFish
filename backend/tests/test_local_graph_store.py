@@ -41,6 +41,10 @@ class FakeCompany(FakeEntityModel):
     """公司"""
 
 
+class FakeProduct(FakeEntityModel):
+    """产品"""
+
+
 class FakeEdgeModel:
     """雇佣关系"""
 
@@ -72,8 +76,9 @@ def _seed_graph(store, graph_id="g1"):
     store.create_graph(graph_id=graph_id, name="demo", description="d")
     store.set_ontology(
         graph_ids=[graph_id],
-        entities={"Company": FakeCompany, "Person": FakeEntityModel},
-        edges={"CEO_OF": (FakeEdgeModel, [FakeSourceTarget()])},
+        entities={"Company": FakeCompany, "Person": FakeEntityModel, "Product": FakeProduct},
+        edges={"CEO_OF": (FakeEdgeModel, [FakeSourceTarget()]),
+               "DEVELOPS": (FakeEdgeModel, [FakeSourceTarget()])},
     )
 
 

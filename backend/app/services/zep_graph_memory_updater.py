@@ -618,6 +618,13 @@ class ZepGraphMemoryUpdater:
                 )
                 if getattr(episode, "processed", False):
                     pending.remove(episode_uuid)
+                    continue
+                # local 后端把抽取失败标在 episode 上：立刻失败，不等满 ingest 超时
+                if getattr(episode, "extraction_failed", False):
+                    raise RuntimeError(
+                        "episode 抽取失败，模拟图谱写回不完整: "
+                        f"{episode_uuid}: {getattr(episode, 'extraction_error', '') or 'unknown error'}"
+                    )
             if pending:
                 time.sleep(3)
         self._pending_episode_uuids = []

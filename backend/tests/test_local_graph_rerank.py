@@ -108,7 +108,10 @@ def test_rerank_scores_payload_maps_by_index():
                            {"index": 7, "relevance_score": 0.5}]}
 
     assert LocalGraphStore._rerank_scores_from_payload(payload, 2) == [0.9, 0.2]
-    assert LocalGraphStore._rerank_scores_from_payload({}, 2) == [0.0, 0.0]
+    # 缺条目的响应返回 None，由调用方回退 RRF（拿 0 补齐会让坏响应看起来像精排过）
+    assert LocalGraphStore._rerank_scores_from_payload({}, 2) is None
+    assert LocalGraphStore._rerank_scores_from_payload(
+        {"results": [{"index": 0, "relevance_score": 0.9}]}, 2) is None
 
 
 def test_rerank_scores_calls_http_endpoint(store, monkeypatch):

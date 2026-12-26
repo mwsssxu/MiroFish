@@ -110,9 +110,27 @@ CREATE TABLE IF NOT EXISTS edge_embeddings (
 TERMINAL_BATCH_STATES = {"succeeded", "partial", "failed"}
 RERANK_TIMEOUT_SECONDS = 30.0
 
+# 抽取请求失败（429/5xx/超时）的重试次数与退避基数；注入的 extractor 不走重试
+EXTRACT_MAX_ATTEMPTS = 3
+EXTRACT_RETRY_BACKOFF_SECONDS = 1.0
+
+# 长查询名字兜底的过滤：单字名字与通用词（如「公司」「平台」）会误命中，不作为召回依据
+MENTION_FALLBACK_MIN_NAME_LENGTH = 2
+MENTION_FALLBACK_GENERIC_NAMES = frozenset({
+    "公司", "平台", "系统", "项目", "集团", "客户", "产品", "技术", "市场", "团队",
+    "用户", "数据", "服务", "行业", "企业", "组织", "政府", "部门", "人员", "会议",
+    "协议", "合同", "总部", "业务", "方案", "能力", "客户方", "合作方",
+})
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _clean_str(value: Any) -> str:
+    """只接受字符串字段：LLM 偶尔返回数字/对象/None，非字符串一律按空处理。"""
+
+    return value.strip() if isinstance(value, str) else ""
 
 
 def _norm(text: str) -> str:
@@ -146,6 +164,9 @@ class LocalEdge:
 class LocalEpisode:
     uuid_: str
     processed: bool
+    # 抽取永久失败标记：轮询方（模拟写回 drain）据此快速失败，不再等满超时
+    extraction_failed: bool = False
+    extraction_error: Optional[str] = None
 
 
 @dataclass
@@ -232,18 +253,27 @@ class LocalGraphStore:
         self._worker: Optional[threading.Thread] = None
         self._pending = 0
         self._idle = threading.Condition(self._lock)
+        self._closed = False
+        self._failed_episodes: Dict[str, str] = {}
 
     # ------------------------------------------------------------------ 基础
     def _ensure_worker(self) -> None:
         with self._lock:
+            if self._closed:
+                return
             if self._worker is None or not self._worker.is_alive():
                 self._worker = threading.Thread(
                     target=self._worker_loop, name="local-graph-worker", daemon=True
                 )
                 self._worker.start()
 
+    def _ensure_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("LocalGraphStore 已关闭")
+
     def _enqueue(self, kind: str, payload: Any) -> None:
         with self._lock:
+            self._ensure_open()
             self._pending += 1
         self._queue.put((kind, payload))
         self._ensure_worker()
@@ -260,6 +290,14 @@ class LocalGraphStore:
         return True
 
     def close(self) -> None:
+        """停止后台 worker 并关闭连接（可重复调用）。"""
+        with self._lock:
+            self._closed = True
+            worker = self._worker
+            self._worker = None
+        if worker is not None and worker.is_alive():
+            self._queue.put((None, None))
+            worker.join(timeout=2.0)
         with self._lock:
             self._conn.close()
 
@@ -269,6 +307,8 @@ class LocalGraphStore:
                 kind, payload = self._queue.get(timeout=0.5)
             except Empty:
                 continue
+            if kind is None:  # close() 的哨兵
+                break
             try:
                 if kind == "episode":
                     self._process_episode(payload)
@@ -303,16 +343,25 @@ class LocalGraphStore:
 
     def delete_graph(self, graph_id: str) -> None:
         with self._lock, self._conn:
-            for table in ("edges", "nodes", "episodes", "batch_items", "batches"):
-                if table == "batch_items":
-                    self._conn.execute(
-                        "DELETE FROM batch_items WHERE episode_uuid IN"
-                        " (SELECT uuid FROM episodes WHERE graph_id=?)",
-                        (graph_id,),
-                    )
-                    continue
-                if table == "batches":
-                    continue
+            episode_uuids = [
+                row["uuid"]
+                for row in self._conn.execute(
+                    "SELECT uuid FROM episodes WHERE graph_id=?", (graph_id,)
+                ).fetchall()
+            ]
+            # batch_items 必须先于 episodes 删除：它按 episode_uuid 关联
+            if episode_uuids:
+                placeholders = ",".join("?" * len(episode_uuids))
+                self._conn.execute(
+                    f"DELETE FROM batch_items WHERE episode_uuid IN ({placeholders})",
+                    episode_uuids,
+                )
+            # graph_builder 建的 batch 都把 graph_id 写进 metadata
+            self._conn.execute(
+                "DELETE FROM batches WHERE json_extract(metadata, '$.graph_id') = ?",
+                (graph_id,),
+            )
+            for table in ("edges", "nodes", "episodes"):
                 self._conn.execute(f"DELETE FROM {table} WHERE graph_id=?", (graph_id,))
             self._conn.execute(
                 "DELETE FROM nodes_fts WHERE uuid NOT IN (SELECT uuid FROM nodes)"
@@ -327,6 +376,8 @@ class LocalGraphStore:
                 "DELETE FROM edge_embeddings WHERE uuid NOT IN (SELECT uuid FROM edges)"
             )
             self._conn.execute("DELETE FROM graphs WHERE graph_id=?", (graph_id,))
+            for episode_uuid in episode_uuids:
+                self._failed_episodes.pop(episode_uuid, None)
 
     def set_ontology(
         self,
@@ -378,6 +429,7 @@ class LocalGraphStore:
         metadata: Dict[str, Any],
         data_type: str = "text",
     ) -> LocalEpisode:
+        self._ensure_open()
         episode_uuid = uuid.uuid4().hex
         with self._lock, self._conn:
             self._conn.execute(
@@ -400,9 +452,15 @@ class LocalGraphStore:
             row = self._conn.execute(
                 "SELECT uuid, processed FROM episodes WHERE uuid=?", (episode_uuid,)
             ).fetchone()
+            error = self._failed_episodes.get(episode_uuid)
         if row is None:
             return LocalEpisode(uuid_=episode_uuid, processed=False)
-        return LocalEpisode(uuid_=row["uuid"], processed=bool(row["processed"]))
+        return LocalEpisode(
+            uuid_=row["uuid"],
+            processed=bool(row["processed"]),
+            extraction_failed=error is not None and not bool(row["processed"]),
+            extraction_error=error,
+        )
 
     # ------------------------------------------------------------------- 读取
     def get_node(self, node_uuid: str) -> Optional[LocalNode]:
@@ -545,7 +603,14 @@ class LocalGraphStore:
                 "SELECT uuid, name FROM nodes WHERE graph_id=?", (graph_id,)
             ).fetchall()
         mentioned = sorted(
-            (row for row in node_rows if row["name"] and row["name"] in text),
+            (
+                row
+                for row in node_rows
+                if row["name"]
+                and len(row["name"]) >= MENTION_FALLBACK_MIN_NAME_LENGTH
+                and row["name"] not in MENTION_FALLBACK_GENERIC_NAMES
+                and row["name"] in text
+            ),
             key=lambda row: len(row["name"]),
             reverse=True,
         )
@@ -600,26 +665,41 @@ class LocalGraphStore:
             )
         return vectors
 
-    def _refresh_embeddings(self, pending: List[tuple]) -> None:
-        """为本次抽取涉及的节点/边写入向量；失败只降级，不影响图谱写入。"""
+    def _refresh_embeddings(self, pending: List[tuple]) -> int:
+        """为本次抽取涉及的节点/边写入向量；返回实际写入条数。
+
+        按 EMBEDDING_BATCH_SIZE 分批请求、分批写入：单批失败只跳过该批，不影响其它批。
+        """
         if not pending or not self._embeddings_enabled():
-            return
-        try:
-            vectors = self._embed_texts([text for _, _, text in pending])
-        except Exception as error:
-            logger.warning(f"embedding 写入失败，检索退化为 FTS：{error}")
-            return
+            return 0
         model = self._embedding_model_name()
-        with self._lock, self._conn:
-            for (kind, item_uuid, _), vector in zip(pending, vectors):
-                table = "node_embeddings" if kind == "node" else "edge_embeddings"
-                self._conn.execute(
-                    f"INSERT OR REPLACE INTO {table}(uuid, model, dim, vector) VALUES(?,?,?,?)",
-                    (item_uuid, model, len(vector), array("f", vector).tobytes()),
+        batch_size = max(1, int(Config.EMBEDDING_BATCH_SIZE or 1))
+        written = 0
+        for start in range(0, len(pending), batch_size):
+            chunk = pending[start:start + batch_size]
+            try:
+                vectors = self._embed_texts([text for _, _, text in chunk])
+            except Exception as error:
+                logger.warning(
+                    f"embedding 写入失败，跳过 {len(chunk)} 条，检索退化为 FTS：{error}"
                 )
+                continue
+            with self._lock, self._conn:
+                for (kind, item_uuid, _), vector in zip(chunk, vectors):
+                    table = "node_embeddings" if kind == "node" else "edge_embeddings"
+                    self._conn.execute(
+                        f"INSERT OR REPLACE INTO {table}(uuid, model, dim, vector)"
+                        " VALUES(?,?,?,?)",
+                        (item_uuid, model, len(vector), array("f", vector).tobytes()),
+                    )
+                    written += 1
+        return written
 
     def embed_graph(self, graph_id: str) -> int:
-        """为缺少当前模型向量的节点/边补写向量（切换 embedding 模型后调用）。"""
+        """为缺少当前模型向量的节点/边补写向量（切换 embedding 模型后调用）。
+
+        返回实际写入的向量条数（embedding 请求失败时为 0）。
+        """
         if not self._embeddings_enabled():
             return 0
         model = self._embedding_model_name()
@@ -640,8 +720,7 @@ class LocalGraphStore:
         pending += [
             ("edge", row["uuid"], f"{row['name']}\n{row['fact'] or ''}") for row in edge_rows
         ]
-        self._refresh_embeddings(pending)
-        return len(pending)
+        return self._refresh_embeddings(pending)
 
     def _load_vectors(self, kind: str, graph_id: str) -> List[tuple]:
         table, owner = (
@@ -701,7 +780,7 @@ class LocalGraphStore:
     def _rerank_enabled(self) -> bool:
         return self._reranker is not None or bool(Config.RERANK_MODEL)
 
-    def _rerank_scores(self, query: str, documents: List[str]) -> List[float]:
+    def _rerank_scores(self, query: str, documents: List[str]) -> Optional[List[float]]:
         if not documents:
             return []
         if self._reranker is not None:
@@ -718,14 +797,20 @@ class LocalGraphStore:
         return self._rerank_scores_from_payload(response.json(), len(documents))
 
     @staticmethod
-    def _rerank_scores_from_payload(payload: Dict[str, Any], count: int) -> List[float]:
-        """把 {results:[{index, relevance_score}]} 还原成与 documents 同序的分数。"""
-        scores = [0.0] * count
+    def _rerank_scores_from_payload(payload: Dict[str, Any], count: int) -> Optional[List[float]]:
+        """把 {results:[{index, relevance_score}]} 还原成与 documents 同序的分数。
+
+        结果缺任何一条都返回 None（调用方回退 RRF 顺序）：拿 0 补齐会把缺失候选排到最后，
+        看起来像“精排过”，其实是坏响应。
+        """
+        scores: List[Optional[float]] = [None] * count
         for item in payload.get("results") or []:
             index = item.get("index")
             if isinstance(index, int) and 0 <= index < count:
                 scores[index] = float(item.get("relevance_score") or 0.0)
-        return scores
+        if any(score is None for score in scores):
+            return None
+        return [float(score) for score in scores]
 
     def _candidate_texts(self, kind: str, uuids: List[str]) -> Dict[str, str]:
         table, text_col = ("nodes", "summary") if kind == "nodes" else ("edges", "fact")
@@ -745,7 +830,7 @@ class LocalGraphStore:
         except Exception as error:
             logger.warning(f"rerank 失败，退化为 RRF 顺序：{error}")
             return uuids[:limit]
-        if len(scores) != len(uuids):
+        if scores is None or len(scores) != len(uuids):
             logger.warning("rerank 返回条数与候选数不一致，退化为 RRF 顺序")
             return uuids[:limit]
         ranked = sorted(zip(uuids, scores), key=lambda pair: pair[1], reverse=True)
@@ -753,6 +838,7 @@ class LocalGraphStore:
 
     # ------------------------------------------------------------------- 批处理
     def create_batch(self, *, metadata: Dict[str, Any]) -> Any:
+        self._ensure_open()
         batch_id = uuid.uuid4().hex
         with self._lock, self._conn:
             self._conn.execute(
@@ -762,10 +848,12 @@ class LocalGraphStore:
         return type("LocalBatch", (), {"batch_id": batch_id, "status": "draft"})()
 
     def list_batches(self, *, limit: int, cursor: Optional[int]) -> Any:
+        offset = int(cursor or 0)
         with self._lock:
             rows = self._conn.execute(
-                "SELECT batch_id, status, metadata FROM batches ORDER BY created_at DESC LIMIT ?",
-                (limit,),
+                "SELECT batch_id, status, metadata FROM batches"
+                " ORDER BY created_at DESC, batch_id DESC LIMIT ? OFFSET ?",
+                (limit, offset),
             ).fetchall()
         batches = [
             type(
@@ -779,9 +867,11 @@ class LocalGraphStore:
             )()
             for row in rows
         ]
-        return type("LocalBatchPage", (), {"batches": batches, "next_cursor": None})()
+        next_cursor = offset + limit if len(rows) == limit else None
+        return type("LocalBatchPage", (), {"batches": batches, "next_cursor": next_cursor})()
 
     def add_batch_items(self, *, batch_id: str, items: List[Any]) -> List[LocalBatchItem]:
+        self._ensure_open()
         created: List[LocalBatchItem] = []
         with self._lock, self._conn:
             base = self._conn.execute(
@@ -819,6 +909,7 @@ class LocalGraphStore:
         return created
 
     def process_batch(self, *, batch_id: str) -> Any:
+        self._ensure_open()
         with self._lock, self._conn:
             self._conn.execute(
                 "UPDATE batches SET status='processing' WHERE batch_id=?", (batch_id,)
@@ -914,14 +1005,21 @@ class LocalGraphStore:
 
             self._llm_client = LLMClient()
         prompt = _build_extract_prompt(ontology, text)
-        return self._llm_client.chat_json(
-            messages=[
-                {"role": "system", "content": "你是知识图谱抽取器，只返回 JSON。"},
-                {"role": "user", "content": prompt},
-            ],
-            temperature=0.1,
-            max_tokens=2000,
-        )
+        messages = [
+            {"role": "system", "content": "你是知识图谱抽取器，只返回 JSON。"},
+            {"role": "user", "content": prompt},
+        ]
+        attempts = max(1, int(EXTRACT_MAX_ATTEMPTS))
+        for attempt in range(1, attempts + 1):
+            try:
+                return self._llm_client.chat_json(
+                    messages=messages, temperature=0.1, max_tokens=2000
+                )
+            except Exception as error:
+                if attempt >= attempts:
+                    raise
+                logger.warning(f"抽取请求失败（第 {attempt}/{attempts} 次），将重试: {error}")
+                time.sleep(EXTRACT_RETRY_BACKOFF_SECONDS * attempt)
 
     def _process_episode(self, episode_uuid: str) -> bool:
         with self._lock:
@@ -929,25 +1027,41 @@ class LocalGraphStore:
                 "SELECT graph_id, data, processed FROM episodes WHERE uuid=?", (episode_uuid,)
             ).fetchone()
         if row is None or row["processed"]:
+            with self._lock:
+                self._failed_episodes.pop(episode_uuid, None)
             return True
         graph_id = row["graph_id"]
         with self._lock:
             graph = self._conn.execute(
                 "SELECT ontology FROM graphs WHERE graph_id=?", (graph_id,)
             ).fetchone()
+        if graph is None:
+            logger.warning(f"图谱 {graph_id} 已删除，跳过 episode {episode_uuid[:8]}")
+            return True
         ontology = json.loads(graph["ontology"] or "{}") if graph else {}
         try:
             result = self._extract(ontology, row["data"])
         except Exception as error:
             logger.error(f"episode 抽取失败 {episode_uuid[:8]}: {error}")
+            self._mark_episode_failed(episode_uuid, str(error))
             return False
-        pending = self._merge_extraction(graph_id, result)
+        if not isinstance(result, dict):
+            message = f"抽取结果不是 JSON 对象（{type(result).__name__}）"
+            logger.error(f"episode {episode_uuid[:8]} {message}")
+            self._mark_episode_failed(episode_uuid, message)
+            return False
+        pending = self._merge_extraction(graph_id, result, ontology)
         self._refresh_embeddings(pending)
         with self._lock, self._conn:
             self._conn.execute(
                 "UPDATE episodes SET processed=1 WHERE uuid=?", (episode_uuid,)
             )
+            self._failed_episodes.pop(episode_uuid, None)
         return True
+
+    def _mark_episode_failed(self, episode_uuid: str, error: str) -> None:
+        with self._lock:
+            self._failed_episodes[episode_uuid] = (error or "unknown error")[:300]
 
     def _process_batch(self, batch_id: str) -> None:
         with self._lock:
@@ -958,13 +1072,23 @@ class LocalGraphStore:
             ).fetchall()
         failed = 0
         for row in rows:
-            ok = self._process_episode(row["episode_uuid"])
+            try:
+                ok = self._process_episode(row["episode_uuid"])
+            except Exception as error:  # 单条异常不能让整个 batch 停在 processing
+                logger.error(f"batch item 处理异常 {row['episode_uuid'][:8]}: {error}")
+                self._mark_episode_failed(row["episode_uuid"], str(error))
+                ok = False
+            error_text = None
+            if not ok:
+                with self._lock:
+                    error_text = self._failed_episodes.get(row["episode_uuid"])
+                error_text = (error_text or "processing failed")[:300]
             with self._lock, self._conn:
                 self._conn.execute(
                     "UPDATE batch_items SET status=?, error=? WHERE batch_id=? AND sequence_index=?",
                     (
                         "succeeded" if ok else "failed",
-                        None if ok else "extraction failed",
+                        error_text,
                         batch_id,
                         row["sequence_index"],
                     ),
@@ -976,22 +1100,50 @@ class LocalGraphStore:
                 "UPDATE batches SET status=? WHERE batch_id=?", (status, batch_id)
             )
 
-    def _merge_extraction(self, graph_id: str, result: Dict[str, Any]) -> List[tuple]:
+    @staticmethod
+    def _ontology_names(ontology: Optional[Dict[str, Any]], key: str) -> set:
+        section = (ontology or {}).get(key)
+        if isinstance(section, dict):
+            return {name for name in section if isinstance(name, str) and name}
+        if isinstance(section, list):
+            return {name for name in section if isinstance(name, str) and name}
+        return set()
+
+    def _merge_extraction(
+        self, graph_id: str, result: Dict[str, Any], ontology: Optional[Dict[str, Any]] = None
+    ) -> List[tuple]:
         """写入实体/关系，返回待写入向量的 (kind, uuid, text) 列表。"""
+        if not isinstance(result, dict):
+            logger.warning(f"抽取结果不是 JSON 对象，已忽略: {type(result).__name__}")
+            return []
         entities = result.get("entities") or []
         edges = result.get("edges") or []
+        if not isinstance(entities, list):
+            entities = []
+        if not isinstance(edges, list):
+            edges = []
+        entity_types = self._ontology_names(ontology, "entity_types")
+        edge_types = self._ontology_names(ontology, "edge_types")
         now = _now()
         pending: List[tuple] = []
         with self._lock, self._conn:
+            if self._conn.execute(
+                "SELECT 1 FROM graphs WHERE graph_id=?", (graph_id,)
+            ).fetchone() is None:
+                logger.warning(f"图谱 {graph_id} 已删除，丢弃本次抽取结果")
+                return []
             resolved: Dict[str, str] = {}
             for entity in entities:
                 if not isinstance(entity, dict):
                     continue
-                name = (entity.get("name") or "").strip()
+                name = _clean_str(entity.get("name"))
                 if not name:
                     continue
-                etype = (entity.get("type") or "").strip() or "Entity"
-                summary = (entity.get("summary") or "").strip()
+                etype = _clean_str(entity.get("type")) or "Entity"
+                if entity_types and etype not in entity_types:
+                    logger.debug(f"实体 {name} 的类型 {etype!r} 不在本体中，归为 Entity")
+                    etype = "Entity"
+                summary = _clean_str(entity.get("summary"))
                 attributes = entity.get("attributes") or {}
                 if not isinstance(attributes, dict):
                     attributes = {}
@@ -1003,10 +1155,12 @@ class LocalGraphStore:
             for edge in edges:
                 if not isinstance(edge, dict):
                     continue
-                source_name = (edge.get("source") or "").strip()
-                target_name = (edge.get("target") or "").strip()
-                edge_type = (edge.get("type") or "").strip() or "RELATED_TO"
-                fact = (edge.get("fact") or "").strip()
+                source_name = _clean_str(edge.get("source"))
+                target_name = _clean_str(edge.get("target"))
+                edge_type = _clean_str(edge.get("type")) or "RELATED_TO"
+                if edge_types and edge_type not in edge_types:
+                    edge_type = "RELATED_TO"
+                fact = _clean_str(edge.get("fact"))
                 if not source_name or not target_name:
                     continue
                 source_uuid = resolved.get(_norm(source_name)) or self._ensure_node(
