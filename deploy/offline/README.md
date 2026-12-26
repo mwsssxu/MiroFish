@@ -2,12 +2,13 @@
 
 > 无外网 Linux 主机一键安装：导入预构建镜像 → 生成配置与随机 Token → 启动容器 → 自检。
 > 不需要 npm / uv / pip / 公网；目标机只需已装 Docker（含或不含 compose 插件均可）。
+> 本包架构：**`__ARCH__`**（文件名带 `-__ARCH__`；amd64 与 arm64 各出一份包）。
 
 ## 前置条件
 
 | 项 | 要求 |
 |---|---|
-| 操作系统 | Linux（x86_64 / aarch64，须与本包架构 `__ARCH__` 一致）；macOS 仅用于演示 |
+| 操作系统 | Linux x86_64（用 `-amd64` 包）或 aarch64（用 `-arm64` 包），须与本包架构 `__ARCH__` 一致；macOS 仅用于演示 |
 | Docker | Docker Engine ≥ 20.10 且守护进程运行；`docker compose` 插件可选（没有则用 `docker run`） |
 | 磁盘 | ≥ __IMAGE_GB__ + 2 GB 可用（镜像导入 + 运行 + 备份） |
 | 内存 | 最低 4GB，推荐 8GB（模拟子进程吃内存） |
@@ -52,7 +53,7 @@ sudo ./install.sh           # 保留 .env 与 data/，重建容器；--skip-load
 |---|---|
 | `install.sh` / `uninstall.sh` / `verify.sh` | 安装 / 卸载 / 自检 |
 | `docker-compose.yml.tmpl` | 安装时渲染为 `<prefix>/docker-compose.yml` |
-| `images/mirofish-local-__VERSION__.tar.gz` | 预构建生产镜像（前端 + 后端 + waitress，离线 `docker load`） |
+| `images/mirofish-local-__VERSION__.tar.gz` | 预构建生产镜像（`__ARCH__` 架构；前端 + 后端 + waitress），离线 `docker load` 后自动 tag 成 `mirofish-local:__VERSION__` |
 | `.env.example` | 环境变量模板 |
 | `docs/` | 对外方案 / 架构 / 交付包 / 离线安装说明 |
 | `MANIFEST.json` / `checksums.sha256` | 全部文件 sha256 |

@@ -3,6 +3,8 @@
 import hashlib
 import json
 import os
+import platform
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -110,3 +112,48 @@ def test_frontend_index_injects_runtime_token(tmp_path, monkeypatch):
     escaped = client.get("/").get_data(as_text=True)
     assert 'window.__MIROFISH_TOKEN__="quote\\"token";' in escaped
     graph_store_module.reset_local_stores()
+
+
+def test_offline_installer_supports_amd64_package(tmp_path):
+    result = offline_builder.build(out_dir=str(tmp_path), version="9.9.9", arch="amd64",
+                                   skip_image=True)
+
+    tar_path = Path(result["installer"])
+    assert tar_path.name == "mirofish-local-offering-9.9.9-amd64-offline-installer.tar.gz"
+    assert result["arch"] == "amd64"
+    top = "mirofish-local-offering-9.9.9"
+    with tarfile.open(tar_path) as archive:
+        archive.extractall(tmp_path / "extracted")
+    root = tmp_path / "extracted" / top
+
+    install_sh = (root / "install.sh").read_text(encoding="utf-8")
+    assert 'ARCH="amd64"' in install_sh
+    assert 'PACKAGE_IMAGE_TAG="mirofish-local:${VERSION}-${ARCH}"' in install_sh
+    assert 'IMAGE_TAG="mirofish-local:${VERSION}"' in install_sh
+    assert "docker tag \"$PACKAGE_IMAGE_TAG\" \"$IMAGE_TAG\"" in install_sh
+    assert "镜像架构不匹配" in install_sh
+    uninstall_sh = (root / "uninstall.sh").read_text(encoding="utf-8")
+    assert 'ARCH="amd64"' in uninstall_sh
+    assert "mirofish-local:${VERSION}-${ARCH}" in uninstall_sh
+    assert "amd64" in (root / "README.md").read_text(encoding="utf-8")
+    manifest = json.loads((root / "MANIFEST.json").read_text(encoding="utf-8"))
+    assert manifest["arch"] == "amd64"
+
+
+def test_installer_rejects_package_for_other_arch(tmp_path):
+    if shutil.which("docker") is None:
+        return
+    host_arch = offline_builder._detect_arch()
+    other_arch = "amd64" if host_arch == "arm64" else "arm64"
+    result = offline_builder.build(out_dir=str(tmp_path), version="9.9.9", arch=other_arch,
+                                   skip_image=True)
+    top = "mirofish-local-offering-9.9.9"
+    with tarfile.open(result["installer"]) as archive:
+        archive.extractall(tmp_path / "extracted")
+    root = tmp_path / "extracted" / top
+
+    run = subprocess.run(["./install.sh", "--prefix", str(tmp_path / "prefix")],
+                         cwd=str(root), capture_output=True, text=True)
+    assert run.returncode != 0
+    assert "架构不匹配" in (run.stderr + run.stdout), run.stdout + run.stderr
+    assert not (tmp_path / "prefix").exists()

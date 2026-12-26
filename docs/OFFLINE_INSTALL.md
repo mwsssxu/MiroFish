@@ -2,6 +2,7 @@
 
 把对外交付包升级成**离线安装器**：目标机不需要外网、不需要 npm/uv/pip，只要已装 Docker，
 解压 → `sudo ./install.sh` 一条命令，就得到可用的服务（健康检查通过、前端可开、API Token 已生成）。
+支持 **amd64（x86_64）与 arm64（aarch64）两个架构**，按目标机架构各出一份包（P11）。
 
 ## 1. 两种包的分工
 
@@ -18,7 +19,7 @@
 
 | 项 | 要求 |
 |---|---|
-| 系统 | Linux x86_64 / aarch64（与包架构一致）；macOS 仅用于演示/验证 |
+| 系统 | Linux x86_64（对应 `amd64` 包）或 aarch64（对应 `arm64` 包）；macOS 仅用于演示/验证 |
 | Docker | Engine ≥ 20.10 且守护进程运行；`docker compose` 插件可选（缺失时安装器自动回退 `docker run`） |
 | 磁盘 | 安装包镜像大小 + 2GB 可用（安装器会预检并在不足时中止） |
 | 内存 | 最低 4GB，推荐 8GB |
@@ -30,14 +31,25 @@
 ## 3. 构建（在有 Docker 的构建机）
 
 ```bash
-python3 scripts/build_offline_installer.py --build                 # 镜像不存在时先 docker build（Dockerfile.prod）
-python3 scripts/build_offline_installer.py --image mirofish-local:p9 --version 0.1.0   # 复用已有镜像
+python3 scripts/build_offline_installer.py --build                 # 本机架构（docker server arch），镜像不存在时构建
+python3 scripts/build_offline_installer.py --arch amd64 --build    # 出 amd64 包（本机非 amd64 时自动 buildx --platform linux/amd64）
+python3 scripts/build_offline_installer.py --arch arm64 --build
+python3 scripts/build_offline_installer.py --arch all --build      # 两个架构各出一包
+python3 scripts/build_offline_installer.py --image mirofish-local:p9 --version 0.1.0   # 复用已有同架构镜像
 python3 scripts/build_offline_installer.py --skip-image            # 只打脚本壳（测试/预演，不含镜像 tar）
-python3 scripts/build_offline_installer.py --arch arm64            # 显式指定架构（默认取 docker server arch）
 ```
 
-- 镜像来源：`mirofish-local:<version>`（不存在时按 `--image` 重打 tag，或 `--build` 构建）。
+- **交叉架构构建**：需要 `docker buildx`（Docker Desktop 自带）与 QEMU binfmt（`docker run --platform linux/amd64 alpine uname -m` 能出 `x86_64` 即可）。
+  `Dockerfile.prod` 的前端阶段用 `FROM --platform=$BUILDPLATFORM node:20-bookworm-slim`，交叉构建时 Node 走构建机原生、不走 QEMU；
+  Python 依赖在目标架构下 `uv sync`（amd64 的 psutil 有 manylinux wheel，不需要编译）。
+- 镜像 tag 约定：包内镜像 tag 为 `mirofish-local:<version>-<arch>`（避免与构建机上另一架构的同版本镜像撞 tag）；
+  安装器 `docker load` 后自动 `docker tag` 成 `mirofish-local:<version>` 并校验镜像架构与安装包一致。
+- 国内网络加速：`UV_DEFAULT_INDEX=https://pypi.tuna.tsinghua.edu.cn/simple python3 scripts/build_offline_installer.py --arch amd64 --build`
+  （构建器会以 `--build-arg UV_DEFAULT_INDEX=…` 传给 Dockerfile；实测 PyPI 直连约 1.2MB/s，清华源约 9.7MB/s，amd64 首次构建从 ~20 分钟降到 ~6 分钟）。
 - 打包方式：`docker save <tag> | gzip -1`，包名带架构（`-amd64` / `-arm64`）。
+- 依赖瘦身：`backend/pyproject.toml` 把 `torch==2.9.1` 钉在 **pytorch-cpu 索引**（`[[tool.uv.index]] pytorch-cpu` + `[tool.uv.sources]`）。
+  本应用不跑 GPU（LLM 走网关），若不钉则 linux/amd64 会拖进 ~2GB nvidia CUDA wheel（镜像 ~8GB、安装包 ~3GB）；钉 CPU 版后 amd64 镜像 1.88GB、离线安装包约 398MB（arm64：镜像 1.57GB、安装包约 313MB）。
+- 产物：`dist/mirofish-local-offering-<version>-<arch>-offline-installer.tar.gz`（arm64 ≈ 313MB，amd64 ≈ 398MB）。
 - 包内 `MANIFEST.json` 列出全部文件 sha256（含镜像 tar.gz），并附 `checksums.sha256`。
 
 ## 4. 安装（目标机，3 步）
@@ -47,6 +59,8 @@ tar -xzf mirofish-local-offering-<v>-<arch>-offline-installer.tar.gz
 cd mirofish-local-offering-<v>
 sudo ./install.sh
 ```
+
+> 安装包文件名带架构（`-amd64` / `-arm64`），解压后的目录名不带架构；`./install.sh --dry-run` 第一行会显示包架构与本机架构。
 
 `install.sh` 做的事（6 步）：
 
@@ -98,7 +112,9 @@ sudo ./install.sh                       # 升级：保留 .env 与 data/，重�
 
 | 现象 | 原因 / 处理 |
 |---|---|
-| `架构不匹配：安装包为 arm64，本机为 amd64` | 换对应架构的安装包（构建机 `--arch amd64`）；确认无误可 `--force` |
+| `架构不匹配：安装包为 arm64，本机为 amd64` | 换对应架构的安装包（构建机 `--arch amd64` / `--arch all`）；确认无误可 `--force` |
+| `镜像架构不匹配：镜像为 arm64，安装包为 amd64` | 包内镜像与包架构不一致（拿错镜像或手工 `--image` 了另一架构）→ 用 `--build` 重新出包 |
+| 交叉构建报 `exec format error` / `buildx` 不可用 | 构建机需 buildx + QEMU binfmt（Docker Desktop 默认带；Linux 上 `docker run --privileged --rm tonistiigi/binfmt --install amd64`） |
 | `未找到 docker` / `Docker 守护进程未运行` | 先装/启动 Docker（`systemctl start docker`）；安装器不包含 Docker 本体 |
 | `端口 8080 已被其他容器占用` | `--port 8081` 换端口 |
 | `磁盘空间不足` | 清理磁盘，或 `--skip-load`（已导入过镜像时） |
@@ -108,7 +124,8 @@ sudo ./install.sh                       # 升级：保留 .env 与 data/，重�
 
 ## 8. 已知限制
 
-- 安装器按架构出包（arm64 / amd64 各一份），不提供多架构合一 tar。
+- 安装器按架构出包（`-arm64` / `-amd64` 各一份，各含对应架构镜像），不提供多架构合一 tar；构建机可用 `--arch all` 一次出两份。
+- arm64 镜像仍需 gcc 编译 psutil（PyPI 无 aarch64 wheel），amd64 有 wheel 直接跳过 apt。
 - 单进程 + SQLite 单写者：一个实例一个数据卷；扩容用多实例。
 - Token 为共享密钥（非账号体系）；外网暴露前需 P9.2。
 - 许可 **AGPL-3.0**：离线分发同样须提供完整对应源码（在线交付包 / 仓库）。

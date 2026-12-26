@@ -3,6 +3,7 @@
 set -euo pipefail
 
 VERSION="__VERSION__"
+ARCH="__ARCH__"
 PREFIX="${MIROFISH_HOME:-__PREFIX__}"
 CONTAINER="mirofish-local"
 PURGE="0"
@@ -21,9 +22,11 @@ if docker rm -f "$CONTAINER" >/dev/null 2>&1; then
 else
   echo "[uninstall] 容器 ${CONTAINER} 不存在"
 fi
-if docker image rm "mirofish-local:${VERSION}" >/dev/null 2>&1; then
-  echo "[uninstall] 已删除镜像 mirofish-local:${VERSION}"
-fi
+for tag in "mirofish-local:${VERSION}" "mirofish-local:${VERSION}-${ARCH}"; do
+  if docker image rm "$tag" >/dev/null 2>&1; then
+    echo "[uninstall] 已删除镜像 ${tag}"
+  fi
+done
 if [ "$PURGE" = "1" ]; then
   rm -rf "$PREFIX"
   echo "[uninstall] 已删除 ${PREFIX}（含数据与配置）"

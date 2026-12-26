@@ -29,6 +29,10 @@ dependencies = [
     "python-dotenv>=1.0.0",
     "pydantic>=2.0.0",
     "waitress>=3.0.2",
+
+    # 固定 PyTorch CPU 版：本应用不跑 GPU（LLM 走网关）
+    # 避免 linux/amd64 拖进 ~2GB nvidia CUDA wheel（镜像 ~8GB → ~1.6GB，离线包 ~300MB）
+    "torch==2.9.1",
 ]
 
 [project.optional-dependencies]
@@ -50,3 +54,11 @@ dev = [
 
 [tool.hatch.build.targets.wheel]
 packages = ["app"]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }

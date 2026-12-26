@@ -7,6 +7,7 @@ VERSION="__VERSION__"
 ARCH="__ARCH__"
 IMAGE_GB="__IMAGE_GB__"
 IMAGE_TAG="mirofish-local:${VERSION}"
+PACKAGE_IMAGE_TAG="mirofish-local:${VERSION}-${ARCH}"
 CONTAINER="mirofish-local"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
@@ -59,7 +60,7 @@ ENV_FILE="$PREFIX/.env"
 if [ "$DRY_RUN" = "1" ]; then
   log "[dry-run] 版本 ${VERSION} / 架构 ${ARCH} / 镜像 ${IMAGE_TAG}（约 ${IMAGE_GB}GB）"
   log "[dry-run] 1) 检查 docker、Docker 守护进程、架构（本机 $(uname -m) vs 包 ${ARCH}）、磁盘空间、端口 ${PORT}"
-  log "[dry-run] 2) 导入镜像: docker load -i ${IMAGE_FILE}（已存在则跳过）"
+  log "[dry-run] 2) 导入镜像: docker load -i ${IMAGE_FILE}（包内 tag ${PACKAGE_IMAGE_TAG}，载入后 tag 成 ${IMAGE_TAG}；已存在则跳过）"
   log "[dry-run] 3) 准备目录: ${PREFIX}/data/uploads、${PREFIX}/backups、${ENV_FILE}、docker-compose.yml"
   log "[dry-run] 4) API Token: ${TOKEN:+使用 --token 指定的值}${TOKEN:-自动生成随机值（--no-auth 可关闭）}"
   log "[dry-run] 5) 启动容器 ${CONTAINER}: docker compose -f ${PREFIX}/docker-compose.yml up -d（无 compose 时回退 docker run）"
@@ -104,10 +105,20 @@ if [ "$SKIP_LOAD" = "1" ] || docker image inspect "$IMAGE_TAG" >/dev/null 2>&1; 
   log "镜像已存在，跳过导入: ${IMAGE_TAG}"
 else
   [ -f "$IMAGE_FILE" ] || die "缺少镜像文件: ${IMAGE_FILE}（已有镜像可加 --skip-load）"
-  log "导入镜像 ${IMAGE_TAG}（约 ${IMAGE_GB}GB，可能需要 1-3 分钟）..."
+  log "导入镜像 ${PACKAGE_IMAGE_TAG}（约 ${IMAGE_GB}GB，可能需要 1-3 分钟）..."
   docker load -i "$IMAGE_FILE"
 fi
-docker image inspect "$IMAGE_TAG" >/dev/null 2>&1 || die "镜像导入失败或 tag 不匹配: ${IMAGE_TAG}"
+if ! docker image inspect "$IMAGE_TAG" >/dev/null 2>&1; then
+  if docker image inspect "$PACKAGE_IMAGE_TAG" >/dev/null 2>&1; then
+    docker tag "$PACKAGE_IMAGE_TAG" "$IMAGE_TAG"
+  else
+    die "镜像导入失败或 tag 不匹配: ${PACKAGE_IMAGE_TAG}"
+  fi
+fi
+image_arch="$(docker image inspect --format '{{.Architecture}}' "$IMAGE_TAG" 2>/dev/null || echo unknown)"
+if [ "$image_arch" != "unknown" ] && [ "$image_arch" != "$ARCH" ] && [ "$FORCE" != "1" ]; then
+  die "镜像架构不匹配：镜像为 ${image_arch}，安装包为 ${ARCH}（请换用对应架构的安装包）"
+fi
 
 # ---------------------------------------------------------------- 目录与配置
 mkdir -p "$PREFIX/data/uploads" "$PREFIX/backups"

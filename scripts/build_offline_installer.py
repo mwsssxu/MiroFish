@@ -72,27 +72,63 @@ def _run(command, **kwargs):
     return subprocess.run(command, capture_output=True, text=True, **kwargs)
 
 
-def _ensure_image(tag: str, source_image: str | None, allow_build: bool) -> None:
-    if _run(["docker", "image", "inspect", tag]).returncode == 0:
-        return
-    if source_image and source_image != tag:
-        if _run(["docker", "image", "inspect", source_image]).returncode != 0:
-            raise RuntimeError(f"源镜像不存在: {source_image}（可加 --build 先用 Dockerfile.prod 构建）")
-        result = _run(["docker", "tag", source_image, tag])
-        if result.returncode != 0:
-            raise RuntimeError(f"docker tag 失败: {result.stderr.strip()}")
-        return
-    if not allow_build:
-        raise RuntimeError(
-            f"镜像不存在: {tag}；请先构建（docker build -f Dockerfile.prod -t {tag} .）"
-            " 或加 --build / --image <已有镜像>"
-        )
-    build = subprocess.run(
-        ["docker", "build", "-f", "Dockerfile.prod", "-t", tag, "."],
-        cwd=str(REPO_DIR), capture_output=True, text=True,
-    )
+def _image_arch(tag: str) -> str | None:
+    result = _run(["docker", "image", "inspect", "--format", "{{.Architecture}}", tag])
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
+
+
+def _build_image(tag: str, arch: str) -> None:
+    """同架构用 docker build；交叉架构用 buildx（QEMU），前端阶段走 $BUILDPLATFORM 原生 Node。"""
+
+    if arch == _detect_arch():
+        command = ["docker", "build", "-f", "Dockerfile.prod", "-t", tag, "."]
+    else:
+        if _run(["docker", "buildx", "version"]).returncode != 0:
+            raise RuntimeError(
+                f"交叉构建 {arch} 镜像需要 docker buildx（Docker Desktop 自带）与 QEMU binfmt 支持"
+            )
+        command = ["docker", "buildx", "build", "--platform", f"linux/{arch}", "--load",
+                   "-f", "Dockerfile.prod", "-t", tag, "."]
+    index_url = os.environ.get("UV_DEFAULT_INDEX")
+    if index_url:
+        command += ["--build-arg", f"UV_DEFAULT_INDEX={index_url}"]
+    build = subprocess.run(command, cwd=str(REPO_DIR), capture_output=True, text=True)
     if build.returncode != 0:
         raise RuntimeError(f"docker build 失败:\n{build.stdout[-1200:]}\n{build.stderr[-800:]}")
+
+
+def _ensure_image(package_tag: str, arch: str, source_image: str | None,
+                  allow_build: bool) -> None:
+    """确保 package_tag 指向目标架构的镜像；必要时重打 tag 或构建。
+
+    source_image 缺省为同版本的 canonical tag（mirofish-local:<version>），
+    方便复用构建机上已有的同架构镜像；架构不符时只有 --build 才能交叉重建。
+    """
+
+    existing_arch = _image_arch(package_tag)
+    if existing_arch == arch:
+        return
+    if existing_arch:
+        _run(["docker", "image", "rm", "-f", package_tag])
+    if source_image and source_image != package_tag:
+        source_arch = _image_arch(source_image)
+        if source_arch == arch:
+            result = _run(["docker", "tag", source_image, package_tag])
+            if result.returncode != 0:
+                raise RuntimeError(f"docker tag 失败: {result.stderr.strip()}")
+            return
+        if source_arch is not None and not allow_build:
+            raise RuntimeError(
+                f"源镜像 {source_image} 架构为 {source_arch}，与目标 {arch} 不符（改用 --build 交叉构建）"
+            )
+    if not allow_build:
+        raise RuntimeError(
+            f"镜像不存在: {package_tag}；请加 --build（交叉架构需 docker buildx）"
+            " 或 --image <已有同架构镜像>"
+        )
+    _build_image(package_tag, arch)
 
 
 def _save_image_gz(tag: str, destination: Path) -> int:
@@ -128,7 +164,8 @@ def build(out_dir: str = "dist", version: str | None = None, arch: str | None = 
           skip_image: bool = False, keep_stage: bool = False) -> dict:
     version = version or _default_version()
     arch = arch or _detect_arch()
-    image_tag = f"mirofish-local:{version}"
+    canonical_tag = f"mirofish-local:{version}"
+    package_tag = f"mirofish-local:{version}-{arch}"
 
     out_path = Path(out_dir)
     if not out_path.is_absolute():
@@ -160,12 +197,14 @@ def build(out_dir: str = "dist", version: str | None = None, arch: str | None = 
         )
         image_gb = 0.1
     else:
-        _ensure_image(image_tag, source_image, allow_build)
+        _ensure_image(package_tag, arch, source_image or canonical_tag, allow_build)
         tar_gz = stage / "images" / f"mirofish-local-{version}.tar.gz"
-        size_bytes = _save_image_gz(image_tag, tar_gz)
+        size_bytes = _save_image_gz(package_tag, tar_gz)
         image_gb = max(0.1, round(size_bytes / 1024 ** 3, 1))
         image_info = {
-            "tag": image_tag,
+            "tag": package_tag,
+            "canonical_tag": canonical_tag,
+            "arch": arch,
             "file": f"images/{tar_gz.name}",
             "size_bytes": size_bytes,
             "sha256": _sha256_file(tar_gz),
@@ -236,12 +275,20 @@ def main(argv=None) -> int:
     parser = argparse.ArgumentParser(description="构建 MiroFish 离线安装包")
     parser.add_argument("--out", default="dist")
     parser.add_argument("--version", default=None)
-    parser.add_argument("--arch", default=None, choices=["amd64", "arm64"])
-    parser.add_argument("--image", default=None, help="已有镜像 tag（会 docker tag 成 mirofish-local:<version>）")
-    parser.add_argument("--build", action="store_true", help="镜像不存在时用 Dockerfile.prod 构建")
+    parser.add_argument("--arch", default=None, choices=["amd64", "arm64", "all"],
+                        help="目标架构（默认取构建机 docker 架构；all=两个架构各出一包）")
+    parser.add_argument("--image", default=None,
+                        help="已有同架构镜像 tag（会 docker tag 成 mirofish-local:<version>-<arch>）")
+    parser.add_argument("--build", action="store_true",
+                        help="镜像不存在时构建（交叉架构走 docker buildx --platform）")
     parser.add_argument("--skip-image", action="store_true", help="不打镜像（测试/预演）")
     parser.add_argument("--keep-stage", action="store_true")
     args = parser.parse_args(argv)
+    if args.arch == "all":
+        results = [build(args.out, args.version, arch, args.image, args.build,
+                         args.skip_image, args.keep_stage) for arch in ("arm64", "amd64")]
+        print(json.dumps(results, ensure_ascii=False, indent=2))
+        return 0
     result = build(args.out, args.version, args.arch, args.image, args.build,
                    args.skip_image, args.keep_stage)
     print(json.dumps(result, ensure_ascii=False, indent=2))

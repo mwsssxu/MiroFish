@@ -4,7 +4,8 @@
 |---|---|---|---|
 | 1 | 预演不落地 | `./install.sh --dry-run` | 打印 6 步计划，退出码 0，不改动系统 |
 | 2 | 安装 | `sudo ./install.sh` | 打印访问地址与 API Token；生成 `<prefix>/{.env,docker-compose.yml,install.json,verify.sh,uninstall.sh}` |
-| 3 | 容器健康 | `docker inspect --format '{{.State.Health.Status}}' mirofish-local` | `healthy` |
+| 3 | 镜像架构 | `docker image inspect mirofish-local:__VERSION__ --format '{{.Architecture}}'` | `__ARCH__` |
+| 3b | 容器健康 | `docker inspect --format '{{.State.Health.Status}}' mirofish-local` | `healthy` |
 | 4 | /health 就绪 | `docker exec mirofish-local python -c "import urllib.request;print(urllib.request.urlopen('http://127.0.0.1:5001/health').read().decode())"` | `ready: true`、`graph_backend: "local"`、`graph_db.ok: true` |
 | 5 | 鉴权 | `curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/api/graph/tasks` | `401`；带 `Authorization: Bearer <token>` 为 `200` |
 | 6 | 前端 Token 运行时注入 | `curl -s http://localhost:8080/ \| grep -c '__MIROFISH_TOKEN__'` | `1`（`--no-auth` 时为 0） |
