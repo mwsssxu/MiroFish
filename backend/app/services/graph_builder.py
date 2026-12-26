@@ -27,7 +27,7 @@ from ..utils.zep import (
     is_retryable_zep_error,
 )
 from .text_processor import TextProcessor
-from .graph_store import GraphStore, graph_store_for
+from .graph_store import GraphStore, create_backend_client, graph_store_for
 from ..utils.locale import t, get_locale, set_locale
 
 
@@ -66,10 +66,7 @@ class GraphBuilderService:
     
     def __init__(self, api_key: Optional[str] = None):
         self.api_key = api_key or Config.ZEP_API_KEY
-        if not self.api_key:
-            raise ValueError("ZEP_API_KEY 未配置")
-        
-        self.client = get_zep_client(self.api_key)
+        self.client = create_backend_client(self.api_key, get_zep_client)
         self.task_manager = TaskManager()
 
     @property

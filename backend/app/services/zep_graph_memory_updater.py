@@ -18,7 +18,7 @@ from ..utils.zep import (
     call_zep_read_with_retry,
     get_zep_client,
 )
-from .graph_store import GraphStore, graph_store_for
+from .graph_store import GraphStore, create_backend_client, graph_store_for
 
 logger = get_logger('mirofish.zep_graph_memory_updater')
 
@@ -258,10 +258,7 @@ class ZepGraphMemoryUpdater:
         self.simulation_id = simulation_id or "unknown"
         self.api_key = api_key or Config.ZEP_API_KEY
         
-        if not self.api_key:
-            raise ValueError("ZEP_API_KEY未配置")
-        
-        self.client = get_zep_client(self.api_key)
+        self.client = create_backend_client(self.api_key, get_zep_client)
         
         # 活动队列
         self._activity_queue: Queue = Queue()

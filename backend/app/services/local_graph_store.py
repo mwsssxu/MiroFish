@@ -1,0 +1,856 @@
+"""SQLite + FTS5 的本地 GraphStore 实现（P1）。
+
+表：graphs / nodes / edges / episodes / batches / batch_items + 两张 FTS5 索引表。
+检索：FTS5 trigram（≥3 字）+ LIKE 兜底（短词/无命中）；中文分词交给 trigram。
+抽取：episode 文本 → LLM（LLMClient.chat_json）→ 实体/关系 → 按 (graph_id, type, name)
+      消解合并；写入与抽取在后台 worker 线程执行，接口语义对齐 Zep 的异步模型。
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import threading
+import time
+import uuid
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from queue import Empty, Queue
+from typing import Any, Callable, Dict, List, Optional
+
+from ..config import Config
+from ..utils.logger import get_logger
+
+logger = get_logger("mirofish.local_graph")
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS graphs (
+    graph_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL DEFAULT '',
+    description TEXT NOT NULL DEFAULT '',
+    ontology TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS nodes (
+    uuid TEXT PRIMARY KEY,
+    graph_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    name_norm TEXT NOT NULL,
+    type TEXT NOT NULL DEFAULT 'Entity',
+    labels TEXT NOT NULL DEFAULT '[]',
+    summary TEXT NOT NULL DEFAULT '',
+    attributes TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS nodes_identity ON nodes(graph_id, type, name_norm);
+CREATE TABLE IF NOT EXISTS edges (
+    uuid TEXT PRIMARY KEY,
+    graph_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    fact TEXT NOT NULL DEFAULT '',
+    source_node_uuid TEXT NOT NULL,
+    target_node_uuid TEXT NOT NULL,
+    attributes TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT,
+    valid_at TEXT,
+    invalid_at TEXT,
+    expired_at TEXT
+);
+CREATE UNIQUE INDEX IF NOT EXISTS edges_identity
+    ON edges(graph_id, source_node_uuid, target_node_uuid, name);
+CREATE TABLE IF NOT EXISTS episodes (
+    uuid TEXT PRIMARY KEY,
+    graph_id TEXT NOT NULL,
+    data TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    source_description TEXT NOT NULL DEFAULT '',
+    metadata TEXT NOT NULL DEFAULT '{}',
+    processed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS batches (
+    batch_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'draft',
+    metadata TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS batch_items (
+    batch_id TEXT NOT NULL,
+    sequence_index INTEGER NOT NULL,
+    episode_uuid TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error TEXT,
+    PRIMARY KEY (batch_id, sequence_index)
+);
+CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts
+    USING fts5(uuid UNINDEXED, name, summary, tokenize='trigram');
+CREATE VIRTUAL TABLE IF NOT EXISTS edges_fts
+    USING fts5(uuid UNINDEXED, name, fact, tokenize='trigram');
+"""
+
+TERMINAL_BATCH_STATES = {"succeeded", "partial", "failed"}
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _norm(text: str) -> str:
+    return re.sub(r"\s+", "", (text or "").strip().lower())
+
+
+@dataclass
+class LocalNode:
+    uuid_: str
+    name: str
+    labels: List[str] = field(default_factory=list)
+    summary: str = ""
+    attributes: Dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass
+class LocalEdge:
+    uuid_: str
+    name: str
+    fact: str = ""
+    source_node_uuid: str = ""
+    target_node_uuid: str = ""
+    attributes: Dict[str, Any] = field(default_factory=dict)
+    created_at: Optional[str] = None
+    valid_at: Optional[str] = None
+    invalid_at: Optional[str] = None
+    expired_at: Optional[str] = None
+
+
+@dataclass
+class LocalEpisode:
+    uuid_: str
+    processed: bool
+
+
+@dataclass
+class LocalSearchResult:
+    edges: List[LocalEdge]
+    nodes: List[LocalNode]
+
+
+@dataclass
+class LocalBatchItem:
+    sequence_index: int
+    episode_uuid: str
+    status: str
+    error: Optional[str] = None
+
+
+@dataclass
+class LocalBatchInfo:
+    batch_id: str
+    status: str
+    progress: Any
+    metadata: Dict[str, Any] = field(default_factory=dict)
+
+
+def _build_extract_prompt(ontology: Dict[str, Any], text: str) -> str:
+    entity_types = ontology.get("entity_types", {})
+    edge_types = ontology.get("edge_types", {})
+    ent_lines = "\n".join(
+        f"- {name}: {spec.get('description', '')}"
+        for name, spec in entity_types.items()
+    ) or "- Entity: 通用实体"
+    edge_lines = "\n".join(
+        f"- {name}: {spec.get('description', '')}"
+        for name, spec in edge_types.items()
+    ) or "- RELATED_TO: 一般关系"
+    return f"""从下面的文本中抽取实体与关系，只返回 JSON。
+
+## 可用实体类型
+{ent_lines}
+
+## 可用关系类型
+{edge_lines}
+
+## 输出格式
+{{"entities":[{{"name":"","type":"","summary":"","attributes":{{}}}}],"edges":[{{"source":"","target":"","type":"","fact":""}}]}}
+
+## 规则
+- type 必须来自上面的类型名；没有合适类型就跳过
+- source/target 填实体 name
+- fact 用一句中文陈述，只写文本中出现的信息，不要编造
+
+## 文本
+{text}"""
+
+
+class LocalGraphStore:
+    """SQLite 版 GraphStore：实现与 ZepGraphStore 相同的 17 个原语。"""
+
+    def __init__(
+        self,
+        db_path: Optional[str] = None,
+        *,
+        llm_client: Any = None,
+        extractor: Optional[Callable[[Dict[str, Any], str], Dict[str, Any]]] = None,
+    ):
+        self.db_path = str(db_path or Config.GRAPH_DB_PATH)
+        Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self.client = None
+        self._llm_client = llm_client
+        self._extractor = extractor
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        with self._lock:
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn.executescript(SCHEMA)
+            self._conn.commit()
+        self._queue: Queue = Queue()
+        self._worker: Optional[threading.Thread] = None
+        self._pending = 0
+        self._idle = threading.Condition(self._lock)
+
+    # ------------------------------------------------------------------ 基础
+    def _ensure_worker(self) -> None:
+        with self._lock:
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(
+                    target=self._worker_loop, name="local-graph-worker", daemon=True
+                )
+                self._worker.start()
+
+    def _enqueue(self, kind: str, payload: Any) -> None:
+        with self._lock:
+            self._pending += 1
+        self._queue.put((kind, payload))
+        self._ensure_worker()
+
+    def wait_idle(self, timeout: float = 60.0) -> bool:
+        """测试/脚本用：等待队列与在途任务清空。"""
+        deadline = time.time() + timeout
+        with self._idle:
+            while self._pending > 0:
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    return False
+                self._idle.wait(remaining)
+        return True
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    def _worker_loop(self) -> None:
+        while True:
+            try:
+                kind, payload = self._queue.get(timeout=0.5)
+            except Empty:
+                continue
+            try:
+                if kind == "episode":
+                    self._process_episode(payload)
+                elif kind == "batch":
+                    self._process_batch(payload)
+            except Exception as error:  # 单条失败不能打死 worker
+                logger.error(f"local graph job failed: {kind} {payload} -> {error}")
+            finally:
+                with self._idle:
+                    self._pending = max(0, self._pending - 1)
+                    if self._pending == 0:
+                        self._idle.notify_all()
+
+    # ------------------------------------------------------------ 图谱生命周期
+    def create_graph(self, *, graph_id: str, name: str, description: str) -> None:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO graphs(graph_id, name, description, created_at)"
+                " VALUES(?,?,?,?)",
+                (graph_id, name, description, _now()),
+            )
+
+    def get_graph(self, graph_id: str) -> Any:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT graph_id, name, description FROM graphs WHERE graph_id=?",
+                (graph_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return type("LocalGraph", (), dict(row))
+
+    def delete_graph(self, graph_id: str) -> None:
+        with self._lock, self._conn:
+            for table in ("edges", "nodes", "episodes", "batch_items", "batches"):
+                if table == "batch_items":
+                    self._conn.execute(
+                        "DELETE FROM batch_items WHERE episode_uuid IN"
+                        " (SELECT uuid FROM episodes WHERE graph_id=?)",
+                        (graph_id,),
+                    )
+                    continue
+                if table == "batches":
+                    continue
+                self._conn.execute(f"DELETE FROM {table} WHERE graph_id=?", (graph_id,))
+            self._conn.execute(
+                "DELETE FROM nodes_fts WHERE uuid NOT IN (SELECT uuid FROM nodes)"
+            )
+            self._conn.execute(
+                "DELETE FROM edges_fts WHERE uuid NOT IN (SELECT uuid FROM edges)"
+            )
+            self._conn.execute("DELETE FROM graphs WHERE graph_id=?", (graph_id,))
+
+    def set_ontology(
+        self,
+        *,
+        graph_ids: List[str],
+        entities: Dict[str, Any],
+        edges: Optional[Dict[str, Any]],
+    ) -> None:
+        ontology = {
+            "entity_types": {
+                name: {
+                    "description": (getattr(cls, "__doc__", "") or "").strip(),
+                    "attributes": {
+                        field_name: (getattr(info, "description", "") or "")
+                        for field_name, info in (getattr(cls, "model_fields", {}) or {}).items()
+                    },
+                }
+                for name, cls in (entities or {}).items()
+            },
+            "edge_types": {
+                name: {
+                    "description": (getattr(spec[0], "__doc__", "") or "").strip(),
+                    "source_targets": [
+                        {
+                            "source": getattr(st, "source", None),
+                            "target": getattr(st, "target", None),
+                        }
+                        for st in (spec[1] or [])
+                    ],
+                }
+                for name, spec in (edges or {}).items()
+            },
+        }
+        payload = json.dumps(ontology, ensure_ascii=False)
+        with self._lock, self._conn:
+            for graph_id in graph_ids or []:
+                self._conn.execute(
+                    "UPDATE graphs SET ontology=? WHERE graph_id=?", (payload, graph_id)
+                )
+
+    # -------------------------------------------------------------- 写入 / 抽取
+    def add_episode(
+        self,
+        *,
+        graph_id: str,
+        data: str,
+        created_at: str,
+        source_description: str,
+        metadata: Dict[str, Any],
+        data_type: str = "text",
+    ) -> LocalEpisode:
+        episode_uuid = uuid.uuid4().hex
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO episodes(uuid, graph_id, data, created_at, source_description,"
+                " metadata, processed) VALUES(?,?,?,?,?,?,0)",
+                (
+                    episode_uuid,
+                    graph_id,
+                    data,
+                    created_at or _now(),
+                    source_description or "",
+                    json.dumps(metadata or {}, ensure_ascii=False),
+                ),
+            )
+        self._enqueue("episode", episode_uuid)
+        return LocalEpisode(uuid_=episode_uuid, processed=False)
+
+    def get_episode(self, episode_uuid: str) -> LocalEpisode:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT uuid, processed FROM episodes WHERE uuid=?", (episode_uuid,)
+            ).fetchone()
+        if row is None:
+            return LocalEpisode(uuid_=episode_uuid, processed=False)
+        return LocalEpisode(uuid_=row["uuid"], processed=bool(row["processed"]))
+
+    # ------------------------------------------------------------------- 读取
+    def get_node(self, node_uuid: str) -> Optional[LocalNode]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT uuid, name, labels, summary, attributes FROM nodes WHERE uuid=?",
+                (node_uuid,),
+            ).fetchone()
+        return self._node_from_row(row) if row else None
+
+    def list_node_edges(self, node_uuid: str) -> List[LocalEdge]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM edges WHERE source_node_uuid=? OR target_node_uuid=?",
+                (node_uuid, node_uuid),
+            ).fetchall()
+        return [self._edge_from_row(row) for row in rows]
+
+    def list_nodes(
+        self, graph_id: str, page_size: int = 100, max_items: Optional[int] = None
+    ) -> List[LocalNode]:
+        limit = max_items if max_items else -1
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT uuid, name, labels, summary, attributes FROM nodes"
+                " WHERE graph_id=? ORDER BY created_at, uuid LIMIT ?",
+                (graph_id, limit),
+            ).fetchall()
+        return [self._node_from_row(row) for row in rows]
+
+    def list_edges(
+        self, graph_id: str, page_size: int = 100, max_items: Optional[int] = None
+    ) -> List[LocalEdge]:
+        limit = max_items if max_items else -1
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM edges WHERE graph_id=? ORDER BY created_at, uuid LIMIT ?",
+                (graph_id, limit),
+            ).fetchall()
+        return [self._edge_from_row(row) for row in rows]
+
+    # ------------------------------------------------------------------- 检索
+    def search(
+        self,
+        *,
+        graph_id: str,
+        query: str,
+        limit: int,
+        scope: str,
+        reranker: str,
+    ) -> LocalSearchResult:
+        text = (query or "").strip()
+        edges: List[LocalEdge] = []
+        nodes: List[LocalNode] = []
+        if not text:
+            return LocalSearchResult(edges=edges, nodes=nodes)
+        if scope in ("edges", "both"):
+            edges = self._search_edges(graph_id, text, limit)
+        if scope in ("nodes", "both"):
+            nodes = self._search_nodes(graph_id, text, limit)
+        return LocalSearchResult(edges=edges, nodes=nodes)
+
+    def _search_nodes(self, graph_id: str, text: str, limit: int) -> List[LocalNode]:
+        uuids = self._fts_or_like("nodes", graph_id, text, limit)
+        if not uuids:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT uuid, name, labels, summary, attributes FROM nodes"
+                f" WHERE uuid IN ({','.join('?' * len(uuids))})",
+                uuids,
+            ).fetchall()
+        by_uuid = {row["uuid"]: self._node_from_row(row) for row in rows}
+        return [by_uuid[u] for u in uuids if u in by_uuid]
+
+    def _search_edges(self, graph_id: str, text: str, limit: int) -> List[LocalEdge]:
+        uuids = self._fts_or_like("edges", graph_id, text, limit)
+        if not uuids:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM edges WHERE uuid IN ({','.join('?' * len(uuids))})",
+                uuids,
+            ).fetchall()
+        by_uuid = {row["uuid"]: self._edge_from_row(row) for row in rows}
+        return [by_uuid[u] for u in uuids if u in by_uuid]
+
+    def _fts_or_like(self, kind: str, graph_id: str, text: str, limit: int) -> List[str]:
+        table, text_col = ("nodes", "summary") if kind == "nodes" else ("edges", "fact")
+        terms = [t for t in text.split() if t]
+        fts_terms = [t for t in terms if len(t) >= 3]
+        if fts_terms:
+            match = " OR ".join(f'"{t.replace(chr(34), chr(34) * 2)}"' for t in fts_terms)
+            try:
+                with self._lock:
+                    rows = self._conn.execute(
+                        f"SELECT f.uuid FROM {table}_fts f JOIN {table} t ON t.uuid = f.uuid"
+                        f" WHERE {table}_fts MATCH ? AND t.graph_id = ?"
+                        f" ORDER BY bm25({table}_fts) LIMIT ?",
+                        (match, graph_id, limit),
+                    ).fetchall()
+                if rows:
+                    return [row["uuid"] for row in rows]
+            except sqlite3.OperationalError as error:
+                logger.warning(f"FTS 查询失败，降级 LIKE: {error}")
+        pattern = f"%{terms[0] if terms else text}%"
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT uuid FROM {table} WHERE graph_id=? AND (name LIKE ? OR {text_col} LIKE ?)"
+                " ORDER BY created_at DESC LIMIT ?",
+                (graph_id, pattern, pattern, limit),
+            ).fetchall()
+        return [row["uuid"] for row in rows]
+
+    # ------------------------------------------------------------------- 批处理
+    def create_batch(self, *, metadata: Dict[str, Any]) -> Any:
+        batch_id = uuid.uuid4().hex
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO batches(batch_id, status, metadata, created_at) VALUES(?,?,?,?)",
+                (batch_id, "draft", json.dumps(metadata or {}, ensure_ascii=False), _now()),
+            )
+        return type("LocalBatch", (), {"batch_id": batch_id, "status": "draft"})()
+
+    def list_batches(self, *, limit: int, cursor: Optional[int]) -> Any:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT batch_id, status, metadata FROM batches ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        batches = [
+            type(
+                "LocalBatch",
+                (),
+                {
+                    "batch_id": row["batch_id"],
+                    "status": row["status"],
+                    "metadata": json.loads(row["metadata"] or "{}"),
+                },
+            )()
+            for row in rows
+        ]
+        return type("LocalBatchPage", (), {"batches": batches, "next_cursor": None})()
+
+    def add_batch_items(self, *, batch_id: str, items: List[Any]) -> List[LocalBatchItem]:
+        created: List[LocalBatchItem] = []
+        with self._lock, self._conn:
+            base = self._conn.execute(
+                "SELECT COALESCE(MAX(sequence_index) + 1, 0) AS n FROM batch_items WHERE batch_id=?",
+                (batch_id,),
+            ).fetchone()["n"]
+            for offset, item in enumerate(items):
+                sequence_index = base + offset
+                episode_uuid = uuid.uuid4().hex
+                metadata = getattr(item, "metadata", None) or {}
+                self._conn.execute(
+                    "INSERT INTO episodes(uuid, graph_id, data, created_at, source_description,"
+                    " metadata, processed) VALUES(?,?,?,?,?,?,0)",
+                    (
+                        episode_uuid,
+                        getattr(item, "graph_id", ""),
+                        getattr(item, "data", "") or "",
+                        _now(),
+                        getattr(item, "source_description", "") or "",
+                        json.dumps(metadata, ensure_ascii=False),
+                    ),
+                )
+                self._conn.execute(
+                    "INSERT INTO batch_items(batch_id, sequence_index, episode_uuid, status)"
+                    " VALUES(?,?,?,'pending')",
+                    (batch_id, sequence_index, episode_uuid),
+                )
+                created.append(
+                    LocalBatchItem(
+                        sequence_index=sequence_index,
+                        episode_uuid=episode_uuid,
+                        status="pending",
+                    )
+                )
+        return created
+
+    def process_batch(self, *, batch_id: str) -> Any:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE batches SET status='processing' WHERE batch_id=?", (batch_id,)
+            )
+        self._enqueue("batch", batch_id)
+        return type("LocalBatch", (), {"batch_id": batch_id, "status": "processing"})()
+
+    def get_batch(self, *, batch_id: str) -> LocalBatchInfo:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT batch_id, status, metadata FROM batches WHERE batch_id=?", (batch_id,)
+            ).fetchone()
+            counts = self._conn.execute(
+                "SELECT status, COUNT(*) AS n FROM batch_items WHERE batch_id=? GROUP BY status",
+                (batch_id,),
+            ).fetchall()
+        total = sum(c["n"] for c in counts)
+        succeeded = sum(c["n"] for c in counts if c["status"] == "succeeded")
+        failed = sum(c["n"] for c in counts if c["status"] == "failed")
+        done = succeeded + failed
+        progress = type(
+            "LocalBatchProgress",
+            (),
+            {
+                "percent_complete": (done / total * 100) if total else 0.0,
+                "succeeded_items": succeeded,
+                "failed_items": failed,
+                "total_items": total,
+            },
+        )()
+        if row is None:
+            return LocalBatchInfo(batch_id=batch_id, status="failed", progress=progress)
+        return LocalBatchInfo(
+            batch_id=row["batch_id"],
+            status=row["status"],
+            progress=progress,
+            metadata=json.loads(row["metadata"] or "{}"),
+        )
+
+    def list_batch_items(
+        self, *, batch_id: str, limit: int, cursor: Optional[int]
+    ) -> Any:
+        offset = int(cursor or 0)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT sequence_index, episode_uuid, status, error FROM batch_items"
+                " WHERE batch_id=? ORDER BY sequence_index LIMIT ? OFFSET ?",
+                (batch_id, limit, offset),
+            ).fetchall()
+        items = [
+            LocalBatchItem(
+                sequence_index=row["sequence_index"],
+                episode_uuid=row["episode_uuid"],
+                status=row["status"],
+                error=row["error"],
+            )
+            for row in rows
+        ]
+        next_cursor = offset + limit if len(items) == limit else None
+        return type("LocalBatchItemPage", (), {"items": items, "next_cursor": next_cursor})()
+
+    # ------------------------------------------------------------------- 内部
+    @staticmethod
+    def _node_from_row(row: sqlite3.Row) -> LocalNode:
+        return LocalNode(
+            uuid_=row["uuid"],
+            name=row["name"],
+            labels=json.loads(row["labels"] or "[]"),
+            summary=row["summary"] or "",
+            attributes=json.loads(row["attributes"] or "{}"),
+        )
+
+    @staticmethod
+    def _edge_from_row(row: sqlite3.Row) -> LocalEdge:
+        return LocalEdge(
+            uuid_=row["uuid"],
+            name=row["name"],
+            fact=row["fact"] or "",
+            source_node_uuid=row["source_node_uuid"],
+            target_node_uuid=row["target_node_uuid"],
+            attributes=json.loads(row["attributes"] or "{}"),
+            created_at=row["created_at"],
+            valid_at=row["valid_at"],
+            invalid_at=row["invalid_at"],
+            expired_at=row["expired_at"],
+        )
+
+    def _extract(self, ontology: Dict[str, Any], text: str) -> Dict[str, Any]:
+        if self._extractor is not None:
+            return self._extractor(ontology, text)
+        if self._llm_client is None:
+            from ..utils.llm_client import LLMClient
+
+            self._llm_client = LLMClient()
+        prompt = _build_extract_prompt(ontology, text)
+        return self._llm_client.chat_json(
+            messages=[
+                {"role": "system", "content": "你是知识图谱抽取器，只返回 JSON。"},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.1,
+            max_tokens=2000,
+        )
+
+    def _process_episode(self, episode_uuid: str) -> bool:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT graph_id, data, processed FROM episodes WHERE uuid=?", (episode_uuid,)
+            ).fetchone()
+        if row is None or row["processed"]:
+            return True
+        graph_id = row["graph_id"]
+        with self._lock:
+            graph = self._conn.execute(
+                "SELECT ontology FROM graphs WHERE graph_id=?", (graph_id,)
+            ).fetchone()
+        ontology = json.loads(graph["ontology"] or "{}") if graph else {}
+        try:
+            result = self._extract(ontology, row["data"])
+        except Exception as error:
+            logger.error(f"episode 抽取失败 {episode_uuid[:8]}: {error}")
+            return False
+        self._merge_extraction(graph_id, result)
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE episodes SET processed=1 WHERE uuid=?", (episode_uuid,)
+            )
+        return True
+
+    def _process_batch(self, batch_id: str) -> None:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT sequence_index, episode_uuid FROM batch_items"
+                " WHERE batch_id=? ORDER BY sequence_index",
+                (batch_id,),
+            ).fetchall()
+        failed = 0
+        for row in rows:
+            ok = self._process_episode(row["episode_uuid"])
+            with self._lock, self._conn:
+                self._conn.execute(
+                    "UPDATE batch_items SET status=?, error=? WHERE batch_id=? AND sequence_index=?",
+                    (
+                        "succeeded" if ok else "failed",
+                        None if ok else "extraction failed",
+                        batch_id,
+                        row["sequence_index"],
+                    ),
+                )
+            failed += 0 if ok else 1
+        status = "succeeded" if failed == 0 else ("partial" if failed < len(rows) else "failed")
+        with self._lock, self._conn:
+            self._conn.execute(
+                "UPDATE batches SET status=? WHERE batch_id=?", (status, batch_id)
+            )
+
+    def _merge_extraction(self, graph_id: str, result: Dict[str, Any]) -> None:
+        entities = result.get("entities") or []
+        edges = result.get("edges") or []
+        now = _now()
+        with self._lock, self._conn:
+            resolved: Dict[str, str] = {}
+            for entity in entities:
+                if not isinstance(entity, dict):
+                    continue
+                name = (entity.get("name") or "").strip()
+                if not name:
+                    continue
+                etype = (entity.get("type") or "").strip() or "Entity"
+                summary = (entity.get("summary") or "").strip()
+                attributes = entity.get("attributes") or {}
+                if not isinstance(attributes, dict):
+                    attributes = {}
+                node_uuid = self._upsert_node(
+                    graph_id, name, etype, summary, attributes, now
+                )
+                resolved[_norm(name)] = node_uuid
+            for edge in edges:
+                if not isinstance(edge, dict):
+                    continue
+                source_name = (edge.get("source") or "").strip()
+                target_name = (edge.get("target") or "").strip()
+                edge_type = (edge.get("type") or "").strip() or "RELATED_TO"
+                fact = (edge.get("fact") or "").strip()
+                if not source_name or not target_name:
+                    continue
+                source_uuid = resolved.get(_norm(source_name)) or self._ensure_node(
+                    graph_id, source_name, now
+                )
+                target_uuid = resolved.get(_norm(target_name)) or self._ensure_node(
+                    graph_id, target_name, now
+                )
+                self._upsert_edge(
+                    graph_id, edge_type, fact, source_uuid, target_uuid, now
+                )
+
+    def _upsert_node(
+        self,
+        graph_id: str,
+        name: str,
+        etype: str,
+        summary: str,
+        attributes: Dict[str, Any],
+        now: str,
+    ) -> str:
+        name_norm = _norm(name)
+        row = self._conn.execute(
+            "SELECT uuid, summary, attributes FROM nodes WHERE graph_id=? AND type=? AND name_norm=?",
+            (graph_id, etype, name_norm),
+        ).fetchone()
+        if row is None:
+            node_uuid = uuid.uuid4().hex
+            labels = ["Entity"] if etype == "Entity" else ["Entity", etype]
+            self._conn.execute(
+                "INSERT INTO nodes(uuid, graph_id, name, name_norm, type, labels, summary,"
+                " attributes, created_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (
+                    node_uuid,
+                    graph_id,
+                    name,
+                    name_norm,
+                    etype,
+                    json.dumps(labels, ensure_ascii=False),
+                    summary,
+                    json.dumps(attributes, ensure_ascii=False),
+                    now,
+                ),
+            )
+            self._index_node(node_uuid, name, summary)
+            return node_uuid
+        merged_attributes = json.loads(row["attributes"] or "{}")
+        merged_attributes.update(attributes)
+        merged_summary = row["summary"] or ""
+        if len(summary) > len(merged_summary) and summary not in merged_summary:
+            merged_summary = f"{merged_summary}；{summary}" if merged_summary else summary
+        self._conn.execute(
+            "UPDATE nodes SET summary=?, attributes=? WHERE uuid=?",
+            (
+                merged_summary,
+                json.dumps(merged_attributes, ensure_ascii=False),
+                row["uuid"],
+            ),
+        )
+        self._index_node(row["uuid"], name, merged_summary)
+        return row["uuid"]
+
+    def _ensure_node(self, graph_id: str, name: str, now: str) -> str:
+        row = self._conn.execute(
+            "SELECT uuid FROM nodes WHERE graph_id=? AND name_norm=? LIMIT 1",
+            (graph_id, _norm(name)),
+        ).fetchone()
+        if row:
+            return row["uuid"]
+        return self._upsert_node(graph_id, name, "Entity", "", {}, now)
+
+    def _upsert_edge(
+        self,
+        graph_id: str,
+        name: str,
+        fact: str,
+        source_uuid: str,
+        target_uuid: str,
+        now: str,
+    ) -> None:
+        row = self._conn.execute(
+            "SELECT uuid, fact FROM edges WHERE graph_id=? AND source_node_uuid=?"
+            " AND target_node_uuid=? AND name=?",
+            (graph_id, source_uuid, target_uuid, name),
+        ).fetchone()
+        if row is None:
+            edge_uuid = uuid.uuid4().hex
+            self._conn.execute(
+                "INSERT INTO edges(uuid, graph_id, name, fact, source_node_uuid,"
+                " target_node_uuid, created_at, valid_at) VALUES(?,?,?,?,?,?,?,?)",
+                (edge_uuid, graph_id, name, fact, source_uuid, target_uuid, now, now),
+            )
+            self._index_edge(edge_uuid, name, fact)
+            return
+        merged_fact = row["fact"] or ""
+        if fact and fact != merged_fact and fact not in merged_fact:
+            merged_fact = f"{merged_fact}；{fact}" if merged_fact else fact
+        self._conn.execute(
+            "UPDATE edges SET fact=?, valid_at=? WHERE uuid=?", (merged_fact, now, row["uuid"])
+        )
+        self._index_edge(row["uuid"], name, merged_fact)
+
+    def _index_node(self, node_uuid: str, name: str, summary: str) -> None:
+        self._conn.execute("DELETE FROM nodes_fts WHERE uuid=?", (node_uuid,))
+        self._conn.execute(
+            "INSERT INTO nodes_fts(uuid, name, summary) VALUES(?,?,?)",
+            (node_uuid, name, summary or ""),
+        )
+
+    def _index_edge(self, edge_uuid: str, name: str, fact: str) -> None:
+        self._conn.execute("DELETE FROM edges_fts WHERE uuid=?", (edge_uuid,))
+        self._conn.execute(
+            "INSERT INTO edges_fts(uuid, name, fact) VALUES(?,?,?)",
+            (edge_uuid, name, fact or ""),
+        )

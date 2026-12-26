@@ -10,7 +10,7 @@ from zep_cloud import NotFoundError
 from ..config import Config
 from ..utils.logger import get_logger
 from ..utils.zep import call_zep_read_with_retry, get_zep_client
-from .graph_store import GraphStore, graph_store_for
+from .graph_store import GraphStore, create_backend_client, graph_store_for
 
 logger = get_logger('mirofish.zep_entity_reader')
 
@@ -79,10 +79,7 @@ class ZepEntityReader:
     
     def __init__(self, api_key: Optional[str] = None):
         self.api_key = api_key or Config.ZEP_API_KEY
-        if not self.api_key:
-            raise ValueError("ZEP_API_KEY 未配置")
-        
-        self.client = get_zep_client(self.api_key)
+        self.client = create_backend_client(self.api_key, get_zep_client)
 
     @property
     def store(self) -> GraphStore:

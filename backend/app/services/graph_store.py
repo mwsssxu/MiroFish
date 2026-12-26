@@ -220,13 +220,51 @@ class ZepGraphStore:
         return self.client.batch.list_items(batch_id=batch_id, limit=limit, cursor=cursor)
 
 
-def graph_store_for(client: Any) -> GraphStore:
-    """按 `Config.GRAPH_BACKEND` 把底层客户端包成 GraphStore（P0 仅 zep）。"""
+def create_backend_client(api_key: Optional[str], get_zep_client: Any) -> Any:
+    """按 GRAPH_BACKEND 构造底层客户端：zep → Zep client，local → None。
+
+    `get_zep_client` 由调用方传入，保持各模块原有的 monkeypatch 注入点有效。
+    """
 
     backend = (Config.GRAPH_BACKEND or "zep").strip().lower()
     if backend == "zep":
+        key = api_key or Config.ZEP_API_KEY
+        if not key:
+            raise ValueError("ZEP_API_KEY 未配置")
+        return get_zep_client(key)
+    return None
+
+
+_LOCAL_STORES: Dict[str, Any] = {}
+
+
+def reset_local_stores() -> None:
+    """测试用：清空本地 store 缓存。"""
+
+    _LOCAL_STORES.clear()
+
+
+def graph_store_for(
+    client: Any = None,
+    *,
+    backend: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> GraphStore:
+    """按 `Config.GRAPH_BACKEND` 返回 GraphStore（zep / local）。"""
+
+    name = (backend or Config.GRAPH_BACKEND or "zep").strip().lower()
+    if name == "zep":
         return ZepGraphStore(client)
+    if name == "local":
+        from .local_graph_store import LocalGraphStore
+
+        path = str(db_path or Config.GRAPH_DB_PATH)
+        store = _LOCAL_STORES.get(path)
+        if store is None:
+            store = LocalGraphStore(path)
+            _LOCAL_STORES[path] = store
+        return store
     raise ValueError(
-        f"GRAPH_BACKEND={backend!r} 尚未实现"
+        f"GRAPH_BACKEND={name!r} 尚未实现"
         f"（当前仅支持 {', '.join(Config.SUPPORTED_GRAPH_BACKENDS)}）"
     )

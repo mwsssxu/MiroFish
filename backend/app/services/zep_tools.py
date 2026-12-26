@@ -24,7 +24,7 @@ from ..utils.zep import (
     normalize_zep_search_limit,
     normalize_zep_search_query,
 )
-from .graph_store import GraphStore, graph_store_for
+from .graph_store import GraphStore, create_backend_client, graph_store_for
 
 logger = get_logger('mirofish.zep_tools')
 
@@ -429,10 +429,7 @@ class ZepToolsService:
     
     def __init__(self, api_key: Optional[str] = None, llm_client: Optional[LLMClient] = None):
         self.api_key = api_key or Config.ZEP_API_KEY
-        if not self.api_key:
-            raise ValueError("ZEP_API_KEY 未配置")
-        
-        self.client = get_zep_client(self.api_key)
+        self.client = create_backend_client(self.api_key, get_zep_client)
         # LLM客户端用于InsightForge生成子问题
         self._llm_client = llm_client
         logger.info(t("console.zepToolsInitialized"))

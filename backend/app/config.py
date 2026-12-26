@@ -34,13 +34,16 @@ class Config:
     # Zep配置
     ZEP_API_KEY = os.environ.get('ZEP_API_KEY')
 
-    # 图谱后端（P0 仅支持 zep；本地实现后扩展）
-    SUPPORTED_GRAPH_BACKENDS = ('zep',)
+    # 图谱后端（zep=Zep Cloud；local=本地 SQLite + FTS5）
+    SUPPORTED_GRAPH_BACKENDS = ('zep', 'local')
     GRAPH_BACKEND = (os.environ.get('GRAPH_BACKEND') or 'zep').strip().lower()
     
     # 文件上传配置
     MAX_CONTENT_LENGTH = 50 * 1024 * 1024  # 50MB
     UPLOAD_FOLDER = os.path.join(os.path.dirname(__file__), '../uploads')
+    GRAPH_DB_PATH = os.environ.get('GRAPH_DB_PATH') or os.path.join(
+        UPLOAD_FOLDER, 'graphs', 'local_graph.sqlite3'
+    )
     ALLOWED_EXTENSIONS = {'pdf', 'md', 'txt', 'markdown'}
     
     # 文本处理配置
@@ -67,12 +70,18 @@ class Config:
     REPORT_AGENT_TEMPERATURE = float(os.environ.get('REPORT_AGENT_TEMPERATURE', '0.5'))
     
     @classmethod
+    def requires_zep(cls) -> bool:
+        """当前后端是否需要 Zep Cloud 凭据。"""
+
+        return cls.GRAPH_BACKEND == 'zep'
+
+    @classmethod
     def validate(cls) -> list[str]:
         """验证必要配置"""
         errors: list[str] = []
         if not cls.LLM_API_KEY:
             errors.append("LLM_API_KEY 未配置")
-        if not cls.ZEP_API_KEY:
+        if cls.requires_zep() and not cls.ZEP_API_KEY:
             errors.append("ZEP_API_KEY 未配置")
         if os.environ.get("ZEP_API_URL"):
             errors.append("ZEP_API_URL 不受支持；MiroFish 仅连接 Zep Cloud")
