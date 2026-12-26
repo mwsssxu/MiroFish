@@ -136,8 +136,10 @@ docker compose -f docker-compose.prod.yml start
 | 镜像与编排 | `Dockerfile.prod`、`docker-compose.prod.yml`、`backend/run_prod.py`、`backend/wsgi.py` |
 | 对外能力代码 | `backend/app/utils/auth.py`、`backend/app/api/system.py`、`app/__init__.py`（健康检查 + 前端托管）、`LocalGraphStore.stats()` |
 | 运维脚本 | `backend/scripts/backup_local_graph.py`、`validate_local_graph_backend.py`、`validate_local_simulation_e2e.py` |
-| 文档 | 本文件、`docs/LOCAL_GRAPH_BACKEND.md`（架构与实现）、README 部署段、`.env.example` |
-| 测试 | `backend/tests/test_auth_and_health.py`、`backend/tests/test_backup_script.py` |
+| 演示 | `backend/scripts/demo_local_offering.py`（离线 22 项检查 / `--live` 真实网关验收） |
+| 交付包 | `scripts/build_delivery_package.py` → `dist/mirofish-local-offering-<version>.tar.gz`（源码 + 部署 + 文档 + 演示记录 + 验收清单 + MANIFEST），说明见 `docs/DELIVERY_PACKAGE.md` |
+| 文档 | 本文件、`docs/LOCAL_GRAPH_BACKEND.md`（架构与实现）、`docs/DELIVERY_PACKAGE.md`、README 部署段、`.env.example` |
+| 测试 | `backend/tests/test_auth_and_health.py`、`backend/tests/test_backup_script.py`、`backend/tests/test_demo_and_package.py` |
 
 **客户侧验收清单**：`/health` `ready=true` → 浏览器打开前端 → 未带 Token 的 `/api/*` 返回 401、带 Token 200 → 备份 → 校验 → 恢复演练 → 建图 → 模拟 → 报告全链路（真实 LLM 网关）。
 
@@ -193,7 +195,7 @@ docker compose -f docker-compose.prod.yml start
 
 | 阶段 | 目标 | 关键动作 | 完成信号 |
 |---|---|---|---|
-| **P9.1（本次）** | 最小可交付的私有化方案 | 鉴权、`/health`、备份/恢复、生产镜像 + 前端托管、方案文档 | 265 tests passed；waitress 本地冒烟（/health 200、SPA 200、无 token 401 / 有 token 200）；`docker build -f Dockerfile.prod` 成功，容器实测 `/health` ready、SPA 200、401/200、healthcheck `healthy`（镜像 1.57GB，arm64） |
+| **P9.1（本次）** | 最小可交付的私有化方案 | 鉴权、`/health`、备份/恢复、生产镜像 + 前端托管、方案文档、可演示交付包 | 265 tests passed；waitress 本地冒烟（/health 200、SPA 200、无 token 401 / 有 token 200）；`docker build -f Dockerfile.prod` 成功，容器实测 `/health` ready、SPA 200、401/200、healthcheck `healthy`（镜像 1.57GB，arm64） |
 | **P9.2** | 可签 SLA、可对外暴露 | 账号登录（本地/OIDC）、审计日志、配额限流、OpenAPI、TLS 反代样例、备份定时编排与演练、Prometheus metrics | 外网暴露安全基线（无共享密钥）；10 并发压测通过；审计可查 |
 | **P9.3** | SaaS 多租户 | tenant 维度改造（project/simulation/report/graph 隔离）、计费对账、多实例调度 | 2 租户同库隔离测试通过；计费对账可闭合 |
 
@@ -201,7 +203,7 @@ docker compose -f docker-compose.prod.yml start
 
 ## 10. 今天就能做的第一步
 
-1. 在测试机按 §3 起容器，`/health` 看到 `ready=true`。
+1. `python3 scripts/build_delivery_package.py` 出包（约 1.3MB），在测试机按 §3 起容器，`/health` 看到 `ready=true`；`docker exec mirofish-local python scripts/demo_local_offering.py` 看到 22/22。
 2. 跑一次 `validate_local_graph_backend.py`（30/30）与 `validate_local_simulation_e2e.py --max-rounds 1`（23/23），确认客户网关可用。
 3. 找 1 个 A 类客户，拿 1 份脱敏文档跑完整链路（半天），让对方确认「数据不出域 + 报告可用」。
 

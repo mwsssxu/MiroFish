@@ -4,6 +4,7 @@
 # 访问 http://<host>:8080 （前端与 /api 同源，单容器）；数据落在 ./data/uploads。
 services:
   mirofish:
+    image: mirofish-local:${MIROFISH_IMAGE_TAG:-latest}
     build:
       context: .
       dockerfile: Dockerfile.prod

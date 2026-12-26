@@ -196,6 +196,10 @@ curl -fsS http://127.0.0.1:8080/health    # ready=true
 方案全文（定价/交付/风险/里程碑）见 [`docs/OFFERING_LOCAL_BACKEND.md`](docs/OFFERING_LOCAL_BACKEND.md)，
 架构与实现见 [`docs/LOCAL_GRAPH_BACKEND.md`](docs/LOCAL_GRAPH_BACKEND.md)。
 
+离线演示与交付包：`cd backend && uv run python scripts/demo_local_offering.py`（22 项检查，不联网）；
+`python3 scripts/build_delivery_package.py` 生成可交付的 `dist/mirofish-local-offering-<version>.tar.gz`，
+说明见 [`docs/DELIVERY_PACKAGE.md`](docs/DELIVERY_PACKAGE.md)。
+
 ## 📬 更多交流
 
 <div align="center">

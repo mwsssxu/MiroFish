@@ -195,6 +195,10 @@ curl -fsS http://127.0.0.1:8080/health    # ready=true
 Offering plan (pricing/delivery/risks/milestones, Chinese): [`docs/OFFERING_LOCAL_BACKEND.md`](docs/OFFERING_LOCAL_BACKEND.md).
 Architecture & implementation: [`docs/LOCAL_GRAPH_BACKEND.md`](docs/LOCAL_GRAPH_BACKEND.md).
 
+Offline demo & delivery package: `cd backend && uv run python scripts/demo_local_offering.py` (22 checks, no network);
+`python3 scripts/build_delivery_package.py` builds `dist/mirofish-local-offering-<version>.tar.gz`
+(see [`docs/DELIVERY_PACKAGE.md`](docs/DELIVERY_PACKAGE.md), Chinese).
+
 ## 📬 Join the Conversation
 
 <div align="center">
