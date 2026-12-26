@@ -14,7 +14,6 @@ from zep_cloud import BatchAddItem, EntityEdgeSourceTarget, NotFoundError
 
 from ..config import Config
 from ..models.task import TaskManager, TaskStatus
-from ..utils.zep_paging import fetch_all_nodes, fetch_all_edges
 from ..utils.ontology import (
     MAX_ONTOLOGY_TYPES,
     RESERVED_ONTOLOGY_ATTRIBUTE_NAMES,
@@ -28,6 +27,7 @@ from ..utils.zep import (
     is_retryable_zep_error,
 )
 from .text_processor import TextProcessor
+from .graph_store import GraphStore, graph_store_for
 from ..utils.locale import t, get_locale, set_locale
 
 
@@ -71,6 +71,11 @@ class GraphBuilderService:
         
         self.client = get_zep_client(self.api_key)
         self.task_manager = TaskManager()
+
+    @property
+    def store(self) -> GraphStore:
+        """图谱访问统一走 GraphStore；client 仍可注入（测试/旧代码）。"""
+        return graph_store_for(self.client)
     
     def build_graph_async(
         self,
@@ -231,7 +236,7 @@ class GraphBuilderService:
             graph_id_callback(graph_id)
 
         try:
-            self.client.graph.create(
+            self.store.create_graph(
                 graph_id=graph_id,
                 name=name,
                 description="MiroFish Social Simulation Graph"
@@ -243,7 +248,7 @@ class GraphBuilderService:
             for attempt in range(3):
                 try:
                     call_zep_read_with_retry(
-                        lambda: self.client.graph.get(graph_id),
+                        lambda: self.store.get_graph(graph_id),
                         operation_name=f"reconcile graph create {graph_id}",
                     )
                     reconciliation_error = None
@@ -282,7 +287,7 @@ class GraphBuilderService:
             seen_cursors: set[int] = set()
             while True:
                 page = call_zep_read_with_retry(
-                    lambda: self.client.batch.list(limit=100, cursor=cursor),
+                    lambda: self.store.list_batches(limit=100, cursor=cursor),
                     operation_name=f"reconcile batch create {operation_id}",
                 )
                 for batch in getattr(page, "batches", None) or []:
@@ -396,7 +401,7 @@ class GraphBuilderService:
         
         # 调用Zep API设置本体
         if entity_types or edge_definitions:
-            self.client.graph.set_ontology(
+            self.store.set_ontology(
                 graph_ids=[graph_id],
                 # Zep iterates entities.items(), so edge-only ontologies must
                 # pass an empty dictionary rather than None.
@@ -433,7 +438,7 @@ class GraphBuilderService:
             batch_created_callback(None, operation_id)
 
         try:
-            batch = self.client.batch.create(
+            batch = self.store.create_batch(
                 metadata={
                     "mirofish_operation_id": operation_id,
                     "graph_id": graph_id,
@@ -487,7 +492,7 @@ class GraphBuilderService:
 
             expected_item_count = i + len(items)
             try:
-                item_details = self.client.batch.add(
+                item_details = self.store.add_batch_items(
                     batch_id=batch_id,
                     items=items,
                 )
@@ -543,12 +548,12 @@ class GraphBuilderService:
                     episode_uuids.append(episode_uuid)
 
         try:
-            self.client.batch.process(batch_id=batch_id)
+            self.store.process_batch(batch_id=batch_id)
         except Exception as error:
             # A process response can be lost after the server accepted it.
             # Reconcile with a safe GET instead of issuing a second POST.
             summary = call_zep_read_with_retry(
-                lambda: self.client.batch.get(batch_id=batch_id),
+                lambda: self.store.get_batch(batch_id=batch_id),
                 operation_name=f"reconcile batch {batch_id}",
             )
             if getattr(summary, "status", None) in {None, "draft"}:
@@ -585,7 +590,7 @@ class GraphBuilderService:
         seen_cursors: set[int] = set()
         while True:
             page = call_zep_read_with_retry(
-                lambda: self.client.batch.list_items(
+                lambda: self.store.list_batch_items(
                     batch_id=batch_id,
                     limit=100,
                     cursor=cursor,
@@ -624,7 +629,7 @@ class GraphBuilderService:
         """Read a persisted batch identity for restart reconciliation."""
 
         return call_zep_read_with_retry(
-            lambda: self.client.batch.get(batch_id=batch_id),
+            lambda: self.store.get_batch(batch_id=batch_id),
             operation_name=f"get batch {batch_id}",
         )
 
@@ -647,7 +652,7 @@ class GraphBuilderService:
                 )
 
             summary = call_zep_read_with_retry(
-                lambda: self.client.batch.get(batch_id=submission.batch_id),
+                lambda: self.store.get_batch(batch_id=submission.batch_id),
                 operation_name=f"poll batch {submission.batch_id}",
             )
             status = getattr(summary, "status", None)
@@ -752,7 +757,7 @@ class GraphBuilderService:
             # 检查每个 episode 的处理状态
             for ep_uuid in list(pending_episodes):
                 episode = call_zep_read_with_retry(
-                    lambda: self.client.graph.episode.get(uuid_=ep_uuid),
+                    lambda: self.store.get_episode(ep_uuid),
                     operation_name=f"poll episode {ep_uuid}",
                 )
                 is_processed = getattr(episode, 'processed', False)
@@ -777,10 +782,10 @@ class GraphBuilderService:
     def _get_graph_info(self, graph_id: str) -> GraphInfo:
         """获取图谱信息"""
         # 获取节点（分页）
-        nodes = fetch_all_nodes(self.client, graph_id)
+        nodes = self.store.list_nodes(graph_id)
 
         # 获取边（分页）
-        edges = fetch_all_edges(self.client, graph_id)
+        edges = self.store.list_edges(graph_id)
 
         # 统计实体类型
         entity_types = set()
@@ -807,8 +812,8 @@ class GraphBuilderService:
         Returns:
             包含nodes和edges的字典，包括时间信息、属性等详细数据
         """
-        nodes = fetch_all_nodes(self.client, graph_id)
-        edges = fetch_all_edges(self.client, graph_id)
+        nodes = self.store.list_nodes(graph_id)
+        edges = self.store.list_edges(graph_id)
 
         # 创建节点映射用于获取节点名称
         node_map = {}
@@ -876,4 +881,4 @@ class GraphBuilderService:
     
     def delete_graph(self, graph_id: str):
         """删除图谱"""
-        self.client.graph.delete(graph_id=graph_id)
+        self.store.delete_graph(graph_id)

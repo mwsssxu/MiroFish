@@ -18,6 +18,7 @@ from ..utils.zep import (
     call_zep_read_with_retry,
     get_zep_client,
 )
+from .graph_store import GraphStore, graph_store_for
 
 logger = get_logger('mirofish.zep_graph_memory_updater')
 
@@ -287,7 +288,12 @@ class ZepGraphMemoryUpdater:
         self._pending_episode_uuids: List[str] = []
         
         logger.info(f"ZepGraphMemoryUpdater 初始化完成: graph_id={graph_id}, batch_size={self.BATCH_SIZE}")
-    
+
+    @property
+    def store(self) -> GraphStore:
+        """图谱访问统一走 GraphStore；client 仍可注入（测试/旧代码）。"""
+        return graph_store_for(self.client)
+
     def _get_platform_display_name(self, platform: str) -> str:
         """获取平台的显示名称"""
         return self.PLATFORM_DISPLAY_NAMES.get(platform.lower(), platform)
@@ -491,9 +497,8 @@ class ZepGraphMemoryUpdater:
             if deadline is not None and time.time() >= deadline:
                 raise _DrainDeadlineExceeded(processed_count)
             try:
-                episode = self.client.graph.add(
+                episode = self.store.add_episode(
                     graph_id=self.graph_id,
-                    type="text",
                     data=combined_text,
                     created_at=self._to_rfc3339(payload_activities[-1].timestamp),
                     source_description="MiroFish simulation activity batch",
@@ -611,7 +616,7 @@ class ZepGraphMemoryUpdater:
                 )
             for episode_uuid in list(pending):
                 episode = call_zep_read_with_retry(
-                    lambda: self.client.graph.episode.get(uuid_=episode_uuid),
+                    lambda: self.store.get_episode(episode_uuid),
                     operation_name=f"poll simulation episode {episode_uuid}",
                 )
                 if getattr(episode, "processed", False):

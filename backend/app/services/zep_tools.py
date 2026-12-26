@@ -18,13 +18,13 @@ from ..config import Config
 from ..utils.logger import get_logger
 from ..utils.llm_client import LLMClient
 from ..utils.locale import get_locale, t
-from ..utils.zep_paging import fetch_all_nodes, fetch_all_edges
 from ..utils.zep import (
     call_zep_read_with_retry,
     get_zep_client,
     normalize_zep_search_limit,
     normalize_zep_search_query,
 )
+from .graph_store import GraphStore, graph_store_for
 
 logger = get_logger('mirofish.zep_tools')
 
@@ -436,6 +436,11 @@ class ZepToolsService:
         # LLM客户端用于InsightForge生成子问题
         self._llm_client = llm_client
         logger.info(t("console.zepToolsInitialized"))
+
+    @property
+    def store(self) -> GraphStore:
+        """图谱访问统一走 GraphStore；client 仍可注入（测试/旧代码）。"""
+        return graph_store_for(self.client)
     
     @property
     def llm(self) -> LLMClient:
@@ -483,7 +488,7 @@ class ZepToolsService:
 
         try:
             search_results = self._call_with_retry(
-                func=lambda: self.client.graph.search(
+                func=lambda: self.store.search(
                     graph_id=graph_id,
                     query=zep_query,
                     limit=zep_limit,
@@ -655,7 +660,7 @@ class ZepToolsService:
         """
         logger.info(t("console.fetchingAllNodes", graphId=graph_id))
 
-        nodes = fetch_all_nodes(self.client, graph_id)
+        nodes = self.store.list_nodes(graph_id)
 
         result = []
         for node in nodes:
@@ -684,7 +689,7 @@ class ZepToolsService:
         """
         logger.info(t("console.fetchingAllEdges", graphId=graph_id))
 
-        edges = fetch_all_edges(self.client, graph_id)
+        edges = self.store.list_edges(graph_id)
 
         result = []
         for edge in edges:
@@ -723,7 +728,7 @@ class ZepToolsService:
         
         try:
             node = self._call_with_retry(
-                func=lambda: self.client.graph.node.get(uuid_=node_uuid),
+                func=lambda: self.store.get_node(node_uuid),
                 operation_name=t("console.fetchNodeDetailOp", uuid=node_uuid[:8])
             )
             

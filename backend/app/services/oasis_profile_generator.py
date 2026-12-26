@@ -27,6 +27,7 @@ from ..utils.zep import (
     normalize_zep_search_query,
 )
 from .zep_entity_reader import EntityNode, ZepEntityReader
+from .graph_store import GraphStore, graph_store_for
 
 logger = get_logger('mirofish.oasis_profile')
 
@@ -270,6 +271,11 @@ class OasisProfileGenerator:
                 self.zep_client = get_zep_client(self.zep_api_key)
             except Exception as e:
                 logger.warning(f"Zep客户端初始化失败: {e}")
+
+    @property
+    def zep_store(self) -> GraphStore:
+        """图谱访问统一走 GraphStore；zep_client 仍可注入（测试/旧代码）。"""
+        return graph_store_for(self.zep_client)
     
     def generate_profile_from_entity(
         self, 
@@ -383,7 +389,7 @@ class OasisProfileGenerator:
         def search_edges():
             """搜索边（事实/关系）- 带重试机制"""
             return call_zep_read_with_retry(
-                lambda: self.zep_client.graph.search(
+                lambda: self.zep_store.search(
                         query=comprehensive_query,
                         graph_id=self.graph_id,
                         limit=30,
@@ -396,7 +402,7 @@ class OasisProfileGenerator:
         def search_nodes():
             """搜索节点（实体摘要）- 带重试机制"""
             return call_zep_read_with_retry(
-                lambda: self.zep_client.graph.search(
+                lambda: self.zep_store.search(
                         query=comprehensive_query,
                         graph_id=self.graph_id,
                         limit=20,

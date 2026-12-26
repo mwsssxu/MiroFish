@@ -33,6 +33,10 @@ class Config:
     
     # Zep配置
     ZEP_API_KEY = os.environ.get('ZEP_API_KEY')
+
+    # 图谱后端（P0 仅支持 zep；本地实现后扩展）
+    SUPPORTED_GRAPH_BACKENDS = ('zep',)
+    GRAPH_BACKEND = (os.environ.get('GRAPH_BACKEND') or 'zep').strip().lower()
     
     # 文件上传配置
     MAX_CONTENT_LENGTH = 50 * 1024 * 1024  # 50MB
@@ -72,6 +76,11 @@ class Config:
             errors.append("ZEP_API_KEY 未配置")
         if os.environ.get("ZEP_API_URL"):
             errors.append("ZEP_API_URL 不受支持；MiroFish 仅连接 Zep Cloud")
+        if cls.GRAPH_BACKEND not in cls.SUPPORTED_GRAPH_BACKENDS:
+            errors.append(
+                f"GRAPH_BACKEND={cls.GRAPH_BACKEND!r} 不受支持"
+                f"（当前仅支持 {', '.join(cls.SUPPORTED_GRAPH_BACKENDS)}）"
+            )
         if cls.DEBUG:
             import warnings
             warnings.warn("Flask DEBUG mode is enabled. Do not use in production.", RuntimeWarning)
