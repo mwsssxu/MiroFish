@@ -199,6 +199,9 @@ curl -fsS http://127.0.0.1:8080/health    # ready=true
 离线演示与交付包：`cd backend && uv run python scripts/demo_local_offering.py`（22 项检查，不联网）；
 `python3 scripts/build_delivery_package.py` 生成可交付的 `dist/mirofish-local-offering-<version>.tar.gz`，
 说明见 [`docs/DELIVERY_PACKAGE.md`](docs/DELIVERY_PACKAGE.md)。
+无外网主机用离线安装器：`python3 scripts/build_offline_installer.py --build` 生成
+`dist/mirofish-local-offering-<version>-<arch>-offline-installer.tar.gz`，目标机 `sudo ./install.sh` 即装即用，
+说明见 [`docs/OFFLINE_INSTALL.md`](docs/OFFLINE_INSTALL.md)。
 
 ## 📬 更多交流
 

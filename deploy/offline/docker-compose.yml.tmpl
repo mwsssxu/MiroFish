@@ -1,0 +1,25 @@
+services:
+  mirofish:
+    image: mirofish-local:__VERSION__
+    container_name: mirofish-local
+    env_file:
+      - .env
+    environment:
+      GRAPH_BACKEND: local
+      FRONTEND_DIST: /app/frontend/dist
+      FLASK_PORT: "5001"
+    ports:
+      - "__PORT__:5001"
+    restart: unless-stopped
+    volumes:
+      - __PREFIX__/data/uploads:/app/backend/uploads
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5001/health', timeout=4).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

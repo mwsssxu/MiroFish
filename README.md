@@ -198,6 +198,9 @@ Architecture & implementation: [`docs/LOCAL_GRAPH_BACKEND.md`](docs/LOCAL_GRAPH_
 Offline demo & delivery package: `cd backend && uv run python scripts/demo_local_offering.py` (22 checks, no network);
 `python3 scripts/build_delivery_package.py` builds `dist/mirofish-local-offering-<version>.tar.gz`
 (see [`docs/DELIVERY_PACKAGE.md`](docs/DELIVERY_PACKAGE.md), Chinese).
+For air-gapped hosts: `python3 scripts/build_offline_installer.py --build` builds
+`dist/mirofish-local-offering-<version>-<arch>-offline-installer.tar.gz`; on the target machine run
+`sudo ./install.sh` (see [`docs/OFFLINE_INSTALL.md`](docs/OFFLINE_INSTALL.md), Chinese).
 
 ## 📬 Join the Conversation
 

@@ -14,8 +14,10 @@ const service = axios.create({
 service.interceptors.request.use(
   config => {
     config.headers['Accept-Language'] = i18n.global.locale.value
-    // 对外部署：后端配置了 MIROFISH_API_TOKEN 时，前端用构建期 VITE_API_TOKEN 携带
-    const token = import.meta.env.VITE_API_TOKEN
+    // 对外部署：优先用后端运行时注入的 window.__MIROFISH_TOKEN__（离线安装器免重建前端），
+    // 其次用构建期 VITE_API_TOKEN
+    const token = (typeof window !== 'undefined' && window.__MIROFISH_TOKEN__)
+      || import.meta.env.VITE_API_TOKEN
     if (token && !config.headers['Authorization']) {
       config.headers['Authorization'] = `Bearer ${token}`
     }

@@ -105,3 +105,15 @@ uv run python scripts/demo_local_offering.py --live --with-simulation --max-roun
   - 前端 401：确认 `.env` 里的 `MIROFISH_API_TOKEN` 与镜像构建参数一致（compose 已把同名变量传给 `VITE_API_TOKEN`）。
   - 镜像在 arm64 上构建：`Dockerfile.prod` 的 python-deps 阶段带 gcc（psutil 需源码编译），运行镜像不含 gcc。
   - 容器内离线演示找不到前端：镜像里 `FRONTEND_DIST=/app/frontend/dist`，用镜像自带 dist 即可。
+
+
+## 5. 离线安装器（P10）
+
+目标机无外网时用离线安装器：预构建镜像（`docker save` + gzip）+ 一条命令 `install.sh` 完成导入镜像、
+生成配置与随机 Token、启动容器、等待健康检查。详见 [`docs/OFFLINE_INSTALL.md`](OFFLINE_INSTALL.md)。
+
+```bash
+python3 scripts/build_offline_installer.py --build
+# → dist/mirofish-local-offering-<version>-<arch>-offline-installer.tar.gz
+# 目标机：tar -xzf … && cd mirofish-local-offering-<version> && sudo ./install.sh
+```

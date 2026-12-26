@@ -315,3 +315,4 @@ uv run --python 3.11 pytest -q
 | — | P8 | 合入 `main` |
 | — | 审查修复 | 删图连带清 batches/batch_items、畸形抽取输出不卡 batch、抽取重试 + 失败标记快速失败、删图竞态、close 停 worker、embed_graph 返回实际写入数、embedding 分批容错、list_batches 分页、名字兜底过滤、未知类型归并、空后端回退 local、rerank 缺条目回退 RRF |
 | — | P9 | 对外提供方案：API Token 鉴权、`/health` 就绪检查、备份/校验/恢复脚本、`Dockerfile.prod` + `docker-compose.prod.yml` + `run_prod.py`（waitress 单进程）、前端同源托管；见 `docs/OFFERING_LOCAL_BACKEND.md` |
+| — | P10 | 离线安装器：预构建镜像 + `deploy/offline/{install.sh,uninstall.sh,verify.sh}`、前端运行时 Token 注入（`window.__MIROFISH_TOKEN__`）；见 `docs/OFFLINE_INSTALL.md` |

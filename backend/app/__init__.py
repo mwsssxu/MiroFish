@@ -2,6 +2,7 @@
 MiroFish Backend - Flask应用工厂
 """
 
+import json
 import os
 import warnings
 
@@ -90,6 +91,21 @@ def create_app(config_class=Config):
     if os.path.isfile(os.path.join(dist_dir, 'index.html')):
         dist_root = os.path.abspath(dist_dir)
 
+        def render_index():
+            """SPA index：运行时把第一个 API Token 注入 window.__MIROFISH_TOKEN__。
+
+            离线安装器在目标机生成 Token 后无需重建前端：前端 axios 优先读这个全局变量。
+            """
+            with open(os.path.join(dist_root, 'index.html'), encoding='utf-8') as handle:
+                html = handle.read()
+            token = (os.environ.get('MIROFISH_API_TOKEN') or '').split(',')[0].strip()
+            if token and '</head>' in html:
+                snippet = f'<script>window.__MIROFISH_TOKEN__={json.dumps(token)};</script>'
+                html = html.replace('</head>', snippet + '</head>', 1)
+            response = app.response_class(html, mimetype='text/html')
+            response.headers['Cache-Control'] = 'no-store'
+            return response
+
         @app.route('/', defaults={'path': ''})
         @app.route('/<path:path>')
         def serve_frontend(path):
@@ -98,7 +114,7 @@ def create_app(config_class=Config):
             candidate = os.path.abspath(os.path.join(dist_root, path))
             if path and candidate.startswith(dist_root + os.sep) and os.path.isfile(candidate):
                 return send_from_directory(dist_root, path)
-            return send_from_directory(dist_root, 'index.html')
+            return render_index()
 
         if should_log_startup:
             logger.info(f"前端静态托管: {dist_root}")
