@@ -157,6 +157,7 @@ add_episode(...) ──► INSERT episodes(processed=0) ──► _enqueue("epis
 - `_merge_extraction` 的归并用 `nodes_identity` / `edges_identity` 唯一索引：同类型同名节点合并（新 summary 更长且未被包含时以「；」追加、attributes 合并），同源同目标同名边合并（新 fact 不重复时以「；」追加、`valid_at` 更新）。
 - 抽取结果做类型归一：只接受字符串字段（非字符串按空处理）；设置了本体时，实体类型不在 `entity_types` 里归为 `Entity`，关系类型不在 `edge_types` 里归为 `RELATED_TO`。
 - 写入前校验图谱仍存在：图谱已删除时丢弃本次抽取结果（不会给已删图谱留下孤儿节点）。
+- 边端点自动补建的节点也进向量队列（`_pending_text_for_node`），pending 按 (kind, uuid) 去重，同一节点/边在一次抽取里只嵌入一次。
 - 注入点（测试/自定义）：`LocalGraphStore(db_path, llm_client=..., extractor=..., embedder=..., reranker=...)`；注入的 callable 优先于配置。
 - `wait_idle(timeout)`：等队列与在途任务清空（测试与验收脚本用它替代 sleep）。
 

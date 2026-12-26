@@ -1163,17 +1163,37 @@ class LocalGraphStore:
                 fact = _clean_str(edge.get("fact"))
                 if not source_name or not target_name:
                     continue
-                source_uuid = resolved.get(_norm(source_name)) or self._ensure_node(
-                    graph_id, source_name, now
-                )
-                target_uuid = resolved.get(_norm(target_name)) or self._ensure_node(
-                    graph_id, target_name, now
-                )
+                source_uuid = resolved.get(_norm(source_name))
+                if source_uuid is None:
+                    source_uuid = self._ensure_node(graph_id, source_name, now)
+                    pending.append(
+                        ("node", source_uuid, self._pending_text_for_node(source_uuid, source_name))
+                    )
+                target_uuid = resolved.get(_norm(target_name))
+                if target_uuid is None:
+                    target_uuid = self._ensure_node(graph_id, target_name, now)
+                    pending.append(
+                        ("node", target_uuid, self._pending_text_for_node(target_uuid, target_name))
+                    )
                 edge_uuid = self._upsert_edge(
                     graph_id, edge_type, fact, source_uuid, target_uuid, now
                 )
                 pending.append(("edge", edge_uuid, f"{edge_type}\n{fact}"))
-        return pending
+        # 同一节点/边在一次抽取里可能被多次引用：按 (kind, uuid) 去重，最后写入的文本为准
+        deduped: Dict[tuple, str] = {}
+        for kind, item_uuid, text in pending:
+            deduped[(kind, item_uuid)] = text
+        return [(kind, item_uuid, text) for (kind, item_uuid), text in deduped.items()]
+
+    def _pending_text_for_node(self, node_uuid: str, fallback_name: str) -> str:
+        """边端点自动补建的节点也要进向量队列（否则它们永远没有向量）。"""
+
+        row = self._conn.execute(
+            "SELECT name, summary FROM nodes WHERE uuid=?", (node_uuid,)
+        ).fetchone()
+        name = row["name"] if row else fallback_name
+        summary = (row["summary"] or "") if row else ""
+        return f"{name}\n{summary}"
 
     def _upsert_node(
         self,

@@ -441,3 +441,55 @@ def test_empty_graph_backend_falls_back_to_local_consistently(tmp_path, monkeypa
     assert isinstance(graph_store_for(None), LocalGraphStore)
     assert create_backend_client(None, lambda _key: object()) is None
     graph_store_module.reset_local_stores()
+
+
+# --------------------------------------------------- 端点节点与 pending 去重
+def test_auto_created_endpoint_nodes_get_embeddings(tmp_path, monkeypatch):
+    """边端点自动补建的节点此前永远没有向量（13 节点只有 12 条向量）。"""
+
+    def edge_only(_ontology, _text):
+        return {
+            "entities": [{"name": "周岚", "type": "Person", "summary": "首席执行官"}],
+            "edges": [{"source": "周岚", "target": "智巡平台", "type": "DEVELOPS", "fact": "研发"}],
+        }
+
+    monkeypatch.setattr(Config, "EMBEDDING_MODEL", "text-embedding-v3")
+    store = LocalGraphStore(str(tmp_path / "endpoint.sqlite3"), extractor=edge_only)
+    store.create_graph(graph_id="g1", name="demo", description="d")
+    store._embedder = lambda texts: [[1.0, 0.0] for _ in texts]
+    store.add_episode(graph_id="g1", data="周岚研发智巡平台", created_at="2026-01-05T09:00:00+00:00",
+                      source_description="doc", metadata={})
+    assert store.wait_idle(timeout=10)
+
+    nodes = store._conn.execute("SELECT COUNT(*) AS n FROM nodes").fetchone()["n"]
+    node_vectors = store._conn.execute("SELECT COUNT(*) AS n FROM node_embeddings").fetchone()["n"]
+    edge_vectors = store._conn.execute("SELECT COUNT(*) AS n FROM edge_embeddings").fetchone()["n"]
+    assert nodes == 2 and node_vectors == 2 and edge_vectors == 1
+    store.close()
+
+
+def test_duplicate_mentions_are_embedded_once(tmp_path, monkeypatch):
+    def duplicate(_ontology, _text):
+        return {
+            "entities": [{"name": "周岚", "type": "Person", "summary": "s"},
+                         {"name": "周岚", "type": "Person", "summary": "s"}],
+            "edges": [{"source": "周岚", "target": "澜舟科技", "type": "CEO_OF", "fact": "f"}],
+        }
+
+    calls = []
+
+    def embedder(texts):
+        calls.append(list(texts))
+        return [[1.0, 0.0] for _ in texts]
+
+    monkeypatch.setattr(Config, "EMBEDDING_MODEL", "text-embedding-v3")
+    store = LocalGraphStore(str(tmp_path / "dedupe.sqlite3"), extractor=duplicate)
+    store.create_graph(graph_id="g1", name="demo", description="d")
+    store._embedder = embedder
+    store.add_episode(graph_id="g1", data="周岚在澜舟科技", created_at="2026-01-05T09:00:00+00:00",
+                      source_description="doc", metadata={})
+    assert store.wait_idle(timeout=10)
+
+    # 周岚 + 端点节点澜舟科技 + 1 条边 = 3 个唯一对象；重复提及只嵌入一次
+    assert len(calls) == 1 and len(calls[0]) == 3
+    store.close()
