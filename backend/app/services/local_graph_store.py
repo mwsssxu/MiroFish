@@ -588,10 +588,17 @@ class LocalGraphStore:
             return [list(map(float, vector)) for vector in self._embedder(texts)]
         if not Config.EMBEDDING_MODEL:
             return []
-        response = self._embedding_client().embeddings.create(
-            model=Config.EMBEDDING_MODEL, input=texts
-        )
-        return [list(item.embedding) for item in sorted(response.data, key=lambda d: d.index)]
+        batch_size = max(1, int(Config.EMBEDDING_BATCH_SIZE or 1))
+        vectors: List[List[float]] = []
+        for start in range(0, len(texts), batch_size):
+            batch = texts[start:start + batch_size]
+            response = self._embedding_client().embeddings.create(
+                model=Config.EMBEDDING_MODEL, input=batch
+            )
+            vectors.extend(
+                list(item.embedding) for item in sorted(response.data, key=lambda d: d.index)
+            )
+        return vectors
 
     def _refresh_embeddings(self, pending: List[tuple]) -> None:
         """为本次抽取涉及的节点/边写入向量；失败只降级，不影响图谱写入。"""

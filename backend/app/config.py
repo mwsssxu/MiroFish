@@ -37,6 +37,8 @@ class Config:
     EMBEDDING_BASE_URL = os.environ.get('EMBEDDING_BASE_URL') or os.environ.get(
         'LLM_BASE_URL', 'https://api.openai.com/v1'
     )
+    # 单次 embeddings 请求的文本条数上限（DashScope 兼容网关为 10；OpenAI 可调大）
+    EMBEDDING_BATCH_SIZE = max(1, int(os.environ.get('EMBEDDING_BATCH_SIZE') or 10))
 
     # 可选：cross-encoder 重排模型（配置后 local 后端对候选精排；留空则仅 RRF）
     RERANK_MODEL = (os.environ.get('RERANK_MODEL') or '').strip()

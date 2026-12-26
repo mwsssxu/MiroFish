@@ -1,5 +1,7 @@
 """LocalGraphStore 的 embedding 混合检索测试：注入玩具 embedder，不联网。"""
 
+from types import SimpleNamespace
+
 import pytest
 
 from app.config import Config
@@ -160,3 +162,30 @@ def test_rrf_fusion_prefers_items_hit_by_both_rankings():
 )
 def test_cosine_edge_cases(left, right, expected):
     assert LocalGraphStore._cosine(left, right) == pytest.approx(expected)
+
+
+def test_embed_texts_batches_requests_for_the_gateway_limit(tmp_path, monkeypatch):
+    """DashScope 兼容网关单次 input 上限 10 条：超过必须分批，否则整批失败无向量。"""
+    calls = []
+
+    class FakeEmbeddings:
+        def create(self, *, model, input):
+            calls.append((model, list(input)))
+            return SimpleNamespace(data=[
+                SimpleNamespace(index=i, embedding=[float(len(text))])
+                for i, text in enumerate(input)
+            ])
+
+    store = LocalGraphStore(str(tmp_path / "batch.sqlite3"))
+    store._embedding_client_instance = SimpleNamespace(embeddings=FakeEmbeddings())
+    monkeypatch.setattr(Config, "EMBEDDING_MODEL", "text-embedding-v3")
+    monkeypatch.setattr(Config, "EMBEDDING_BATCH_SIZE", 10)
+
+    texts = [f"doc-{index}" for index in range(25)]
+    vectors = store._embed_texts(texts)
+
+    assert [len(batch) for _, batch in calls] == [10, 10, 5]
+    assert {model for model, _ in calls} == {"text-embedding-v3"}
+    assert len(vectors) == 25
+    assert vectors[0] == [float(len("doc-0"))]
+    assert vectors[-1] == [float(len("doc-24"))]
