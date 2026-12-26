@@ -301,6 +301,21 @@ class LocalGraphStore:
         with self._lock:
             self._conn.close()
 
+    def stats(self) -> Dict[str, Any]:
+        """行数统计（健康检查 / 备份清单用）。"""
+
+        tables = (
+            "graphs", "nodes", "edges", "episodes", "batches", "batch_items",
+            "node_embeddings", "edge_embeddings",
+        )
+        with self._lock:
+            counts = {
+                table: self._conn.execute(f"SELECT COUNT(*) AS n FROM {table}").fetchone()["n"]
+                for table in tables
+            }
+        counts["db_path"] = self.db_path
+        return counts
+
     def _worker_loop(self) -> None:
         while True:
             try:

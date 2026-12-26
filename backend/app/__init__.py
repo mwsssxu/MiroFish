@@ -9,7 +9,7 @@ import warnings
 # 需要在所有其他导入之前设置
 warnings.filterwarnings("ignore", message=".*resource_tracker.*")
 
-from flask import Flask, request
+from flask import Flask, jsonify, request, send_from_directory
 from flask_cors import CORS
 
 from .config import Config
@@ -48,6 +48,13 @@ def create_app(config_class=Config):
     if should_log_startup:
         logger.info("已注册模拟进程清理函数")
     
+    # API 访问控制（配置 MIROFISH_API_TOKEN 后生效；未配置时不鉴权）
+    from .utils.auth import enforce_api_token
+
+    @app.before_request
+    def require_api_token():
+        return enforce_api_token()
+
     # 请求日志中间件
     @app.before_request
     def log_request():
@@ -68,10 +75,33 @@ def create_app(config_class=Config):
     app.register_blueprint(simulation_bp, url_prefix='/api/simulation')
     app.register_blueprint(report_bp, url_prefix='/api/report')
     
-    # 健康检查
+    # 健康检查 / 就绪检查（不鉴权，供容器探针与运维使用）
     @app.route('/health')
     def health():
-        return {'status': 'ok', 'service': 'MiroFish Backend'}
+        from .api.system import health_payload
+
+        payload = health_payload()
+        return jsonify(payload), (200 if payload.get('ready') else 503)
+
+    # 前端构建产物同源托管（对外部署用；开发模式下没有 dist 就不注册路由）
+    dist_dir = os.environ.get('FRONTEND_DIST') or os.path.abspath(
+        os.path.join(os.path.dirname(__file__), '..', '..', 'frontend', 'dist')
+    )
+    if os.path.isfile(os.path.join(dist_dir, 'index.html')):
+        dist_root = os.path.abspath(dist_dir)
+
+        @app.route('/', defaults={'path': ''})
+        @app.route('/<path:path>')
+        def serve_frontend(path):
+            if path == 'api' or path.startswith('api/'):
+                return jsonify({'success': False, 'error': 'Not Found'}), 404
+            candidate = os.path.abspath(os.path.join(dist_root, path))
+            if path and candidate.startswith(dist_root + os.sep) and os.path.isfile(candidate):
+                return send_from_directory(dist_root, path)
+            return send_from_directory(dist_root, 'index.html')
+
+        if should_log_startup:
+            logger.info(f"前端静态托管: {dist_root}")
     
     if should_log_startup:
         logger.info(f"图谱后端: {Config.GRAPH_BACKEND}（local=SQLite+FTS5+向量；zep=Zep Cloud）")

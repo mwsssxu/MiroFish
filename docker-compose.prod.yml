@@ -1,0 +1,34 @@
+# 对外部署（本地图谱后端）：
+#   cp .env.example .env   # 填 LLM_API_KEY / 模型 / 可选 MIROFISH_API_TOKEN
+#   docker compose -f docker-compose.prod.yml up -d --build
+# 访问 http://<host>:8080 （前端与 /api 同源，单容器）；数据落在 ./data/uploads。
+services:
+  mirofish:
+    build:
+      context: .
+      dockerfile: Dockerfile.prod
+      args:
+        VITE_API_BASE_URL: ""
+        VITE_API_TOKEN: "${MIROFISH_API_TOKEN:-}"
+    container_name: mirofish-local
+    env_file:
+      - .env
+    environment:
+      GRAPH_BACKEND: local
+      FRONTEND_DIST: /app/frontend/dist
+      FLASK_PORT: "5001"
+    ports:
+      - "8080:5001"
+    restart: unless-stopped
+    volumes:
+      - ./data/uploads:/app/backend/uploads
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:5001/health', timeout=4).status == 200 else 1)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s

@@ -58,6 +58,9 @@
 | `RERANK_MODEL` | 空 | 留空 = 只做 RRF；如 `qwen3-rerank` |
 | `RERANK_API_KEY` / `RERANK_BASE_URL` | 回退 `LLM_*` | rerank 网关 |
 | `ZEP_API_KEY` | 空 | 仅 `GRAPH_BACKEND=zep` 时必需 |
+| `MIROFISH_API_TOKEN` | 空（不鉴权） | 对外部署：设置后 `/api/*` 需 `Authorization: Bearer` 或 `X-API-Key`；`/health` 与 CORS 预检放行 |
+| `FRONTEND_DIST` | `frontend/dist` | 对外部署：存在 `index.html` 时后端同源托管 SPA |
+| `GRAPH_BACKUP_DIR` | `backend/uploads/backups` | 备份脚本默认输出目录 |
 
 `Config.validate()` 只在 `requires_zep()`（即显式 `zep`）时检查 `ZEP_API_KEY`；默认 `local` 只需 `LLM_API_KEY`。
 
@@ -311,3 +314,4 @@ uv run --python 3.11 pytest -q
 | `ac6b059` | P7 | 完整模拟验收脚本 + embedding 分批修复 |
 | — | P8 | 合入 `main` |
 | — | 审查修复 | 删图连带清 batches/batch_items、畸形抽取输出不卡 batch、抽取重试 + 失败标记快速失败、删图竞态、close 停 worker、embed_graph 返回实际写入数、embedding 分批容错、list_batches 分页、名字兜底过滤、未知类型归并、空后端回退 local、rerank 缺条目回退 RRF |
+| — | P9 | 对外提供方案：API Token 鉴权、`/health` 就绪检查、备份/校验/恢复脚本、`Dockerfile.prod` + `docker-compose.prod.yml` + `run_prod.py`（waitress 单进程）、前端同源托管；见 `docs/OFFERING_LOCAL_BACKEND.md` |

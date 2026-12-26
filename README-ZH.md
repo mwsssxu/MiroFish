@@ -182,6 +182,20 @@ docker compose up -d
 
 > 在 `docker-compose.yml` 中已通过注释提供加速镜像地址，可按需替换
 
+### 三、对外部署（私有化，本地图谱后端）
+
+面向「数据不出域」的私有化交付：单容器（前端同源托管 + waitress 单进程）、API Token 鉴权、`/health` 就绪检查、SQLite 在线备份/恢复。
+
+```bash
+cp .env.example .env                      # 填 LLM_API_KEY 等；建议设 MIROFISH_API_TOKEN=<随机长串>
+docker compose -f docker-compose.prod.yml up -d --build
+curl -fsS http://127.0.0.1:8080/health    # ready=true
+# 备份：docker exec mirofish-local python scripts/backup_local_graph.py backup --keep 7
+```
+
+方案全文（定价/交付/风险/里程碑）见 [`docs/OFFERING_LOCAL_BACKEND.md`](docs/OFFERING_LOCAL_BACKEND.md)，
+架构与实现见 [`docs/LOCAL_GRAPH_BACKEND.md`](docs/LOCAL_GRAPH_BACKEND.md)。
+
 ## 📬 更多交流
 
 <div align="center">

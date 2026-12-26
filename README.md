@@ -182,6 +182,19 @@ Reads `.env` from root directory by default, maps ports `3000 (frontend) / 5001 
 
 > Mirror address for faster pulling is provided as comments in `docker-compose.yml`, replace if needed.
 
+### Option 3: Private On-Premise Deployment (Local Graph Backend)
+
+Single container (same-origin frontend + single-process waitress), API token auth, `/health` readiness, online SQLite backup/restore.
+
+```bash
+cp .env.example .env                      # fill LLM_API_KEY etc.; set MIROFISH_API_TOKEN=<random>
+docker compose -f docker-compose.prod.yml up -d --build
+curl -fsS http://127.0.0.1:8080/health    # ready=true
+```
+
+Offering plan (pricing/delivery/risks/milestones, Chinese): [`docs/OFFERING_LOCAL_BACKEND.md`](docs/OFFERING_LOCAL_BACKEND.md).
+Architecture & implementation: [`docs/LOCAL_GRAPH_BACKEND.md`](docs/LOCAL_GRAPH_BACKEND.md).
+
 ## 📬 Join the Conversation
 
 <div align="center">
