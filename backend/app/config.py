@@ -30,6 +30,13 @@ class Config:
     LLM_MODEL_NAME = os.environ.get('LLM_MODEL_NAME', 'gpt-4o-mini')
     # 可选：思考型模型的思考强度（如 none 关闭思考）；留空则不发送该参数
     LLM_REASONING_EFFORT = (os.environ.get('LLM_REASONING_EFFORT') or '').strip() or None
+
+    # 可选：embedding 模型（配置后启用向量混合检索；留空则仅 FTS5）
+    EMBEDDING_MODEL = (os.environ.get('EMBEDDING_MODEL') or '').strip()
+    EMBEDDING_API_KEY = os.environ.get('EMBEDDING_API_KEY') or os.environ.get('LLM_API_KEY')
+    EMBEDDING_BASE_URL = os.environ.get('EMBEDDING_BASE_URL') or os.environ.get(
+        'LLM_BASE_URL', 'https://api.openai.com/v1'
+    )
     
     # Zep配置
     ZEP_API_KEY = os.environ.get('ZEP_API_KEY')

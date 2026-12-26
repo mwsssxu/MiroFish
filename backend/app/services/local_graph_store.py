@@ -9,11 +9,13 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 import threading
 import time
 import uuid
+from array import array
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -87,6 +89,18 @@ CREATE VIRTUAL TABLE IF NOT EXISTS nodes_fts
     USING fts5(uuid UNINDEXED, name, summary, tokenize='trigram');
 CREATE VIRTUAL TABLE IF NOT EXISTS edges_fts
     USING fts5(uuid UNINDEXED, name, fact, tokenize='trigram');
+CREATE TABLE IF NOT EXISTS node_embeddings (
+    uuid TEXT PRIMARY KEY,
+    model TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    vector BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS edge_embeddings (
+    uuid TEXT PRIMARY KEY,
+    model TEXT NOT NULL,
+    dim INTEGER NOT NULL,
+    vector BLOB NOT NULL
+);
 """
 
 TERMINAL_BATCH_STATES = {"succeeded", "partial", "failed"}
@@ -191,12 +205,15 @@ class LocalGraphStore:
         *,
         llm_client: Any = None,
         extractor: Optional[Callable[[Dict[str, Any], str], Dict[str, Any]]] = None,
+        embedder: Optional[Callable[[List[str]], List[List[float]]]] = None,
     ):
         self.db_path = str(db_path or Config.GRAPH_DB_PATH)
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self.client = None
         self._llm_client = llm_client
         self._extractor = extractor
+        self._embedder = embedder
+        self._embedding_client_instance = None
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
@@ -295,6 +312,12 @@ class LocalGraphStore:
             )
             self._conn.execute(
                 "DELETE FROM edges_fts WHERE uuid NOT IN (SELECT uuid FROM edges)"
+            )
+            self._conn.execute(
+                "DELETE FROM node_embeddings WHERE uuid NOT IN (SELECT uuid FROM nodes)"
+            )
+            self._conn.execute(
+                "DELETE FROM edge_embeddings WHERE uuid NOT IN (SELECT uuid FROM edges)"
             )
             self._conn.execute("DELETE FROM graphs WHERE graph_id=?", (graph_id,))
 
@@ -436,7 +459,7 @@ class LocalGraphStore:
         return LocalSearchResult(edges=edges, nodes=nodes)
 
     def _search_nodes(self, graph_id: str, text: str, limit: int) -> List[LocalNode]:
-        uuids = self._fts_or_like("nodes", graph_id, text, limit)
+        uuids = self._hybrid_uuids("nodes", graph_id, text, limit)
         if not uuids:
             return []
         with self._lock:
@@ -449,7 +472,7 @@ class LocalGraphStore:
         return [by_uuid[u] for u in uuids if u in by_uuid]
 
     def _search_edges(self, graph_id: str, text: str, limit: int) -> List[LocalEdge]:
-        uuids = self._fts_or_like("edges", graph_id, text, limit)
+        uuids = self._hybrid_uuids("edges", graph_id, text, limit)
         if not uuids:
             return []
         with self._lock:
@@ -459,6 +482,13 @@ class LocalGraphStore:
             ).fetchall()
         by_uuid = {row["uuid"]: self._edge_from_row(row) for row in rows}
         return [by_uuid[u] for u in uuids if u in by_uuid]
+
+    def _hybrid_uuids(self, kind: str, graph_id: str, text: str, limit: int) -> List[str]:
+        """FTS5（BM25）与向量余弦两路召回，RRF 融合。向量不可用时退化为纯 FTS/LIKE。"""
+        pool = max(limit * 3, 20)
+        lexical = self._fts_or_like(kind, graph_id, text, pool)
+        semantic = self._vector_rank(kind, graph_id, text, pool)
+        return self._rrf(lexical, semantic)[:limit]
 
     def _fts_or_like(self, kind: str, graph_id: str, text: str, limit: int) -> List[str]:
         table, text_col = ("nodes", "summary") if kind == "nodes" else ("edges", "fact")
@@ -486,6 +516,134 @@ class LocalGraphStore:
                 (graph_id, pattern, pattern, limit),
             ).fetchall()
         return [row["uuid"] for row in rows]
+
+    # ------------------------------------------------------------------ 向量
+    def _embeddings_enabled(self) -> bool:
+        return self._embedder is not None or bool(Config.EMBEDDING_MODEL)
+
+    def _embedding_model_name(self) -> str:
+        if self._embedder is not None:
+            return Config.EMBEDDING_MODEL or "custom"
+        return Config.EMBEDDING_MODEL
+
+    def _embedding_client(self) -> Any:
+        if self._embedding_client_instance is None:
+            from openai import OpenAI
+
+            self._embedding_client_instance = OpenAI(
+                api_key=Config.EMBEDDING_API_KEY,
+                base_url=Config.EMBEDDING_BASE_URL,
+            )
+        return self._embedding_client_instance
+
+    def _embed_texts(self, texts: List[str]) -> List[List[float]]:
+        if not texts:
+            return []
+        if self._embedder is not None:
+            return [list(map(float, vector)) for vector in self._embedder(texts)]
+        if not Config.EMBEDDING_MODEL:
+            return []
+        response = self._embedding_client().embeddings.create(
+            model=Config.EMBEDDING_MODEL, input=texts
+        )
+        return [list(item.embedding) for item in sorted(response.data, key=lambda d: d.index)]
+
+    def _refresh_embeddings(self, pending: List[tuple]) -> None:
+        """为本次抽取涉及的节点/边写入向量；失败只降级，不影响图谱写入。"""
+        if not pending or not self._embeddings_enabled():
+            return
+        try:
+            vectors = self._embed_texts([text for _, _, text in pending])
+        except Exception as error:
+            logger.warning(f"embedding 写入失败，检索退化为 FTS：{error}")
+            return
+        model = self._embedding_model_name()
+        with self._lock, self._conn:
+            for (kind, item_uuid, _), vector in zip(pending, vectors):
+                table = "node_embeddings" if kind == "node" else "edge_embeddings"
+                self._conn.execute(
+                    f"INSERT OR REPLACE INTO {table}(uuid, model, dim, vector) VALUES(?,?,?,?)",
+                    (item_uuid, model, len(vector), array("f", vector).tobytes()),
+                )
+
+    def embed_graph(self, graph_id: str) -> int:
+        """为缺少当前模型向量的节点/边补写向量（切换 embedding 模型后调用）。"""
+        if not self._embeddings_enabled():
+            return 0
+        model = self._embedding_model_name()
+        with self._lock:
+            node_rows = self._conn.execute(
+                "SELECT n.uuid, n.name, n.summary FROM nodes n LEFT JOIN node_embeddings e"
+                " ON e.uuid = n.uuid AND e.model = ? WHERE n.graph_id = ? AND e.uuid IS NULL",
+                (model, graph_id),
+            ).fetchall()
+            edge_rows = self._conn.execute(
+                "SELECT g.uuid, g.name, g.fact FROM edges g LEFT JOIN edge_embeddings e"
+                " ON e.uuid = g.uuid AND e.model = ? WHERE g.graph_id = ? AND e.uuid IS NULL",
+                (model, graph_id),
+            ).fetchall()
+        pending = [
+            ("node", row["uuid"], f"{row['name']}\n{row['summary'] or ''}") for row in node_rows
+        ]
+        pending += [
+            ("edge", row["uuid"], f"{row['name']}\n{row['fact'] or ''}") for row in edge_rows
+        ]
+        self._refresh_embeddings(pending)
+        return len(pending)
+
+    def _load_vectors(self, kind: str, graph_id: str) -> List[tuple]:
+        table, owner = (
+            ("node_embeddings", "nodes") if kind == "nodes" else ("edge_embeddings", "edges")
+        )
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT e.uuid, e.vector FROM {table} e JOIN {owner} o ON o.uuid = e.uuid"
+                " WHERE o.graph_id = ? AND e.model = ?",
+                (graph_id, self._embedding_model_name()),
+            ).fetchall()
+        vectors = []
+        for row in rows:
+            values = array("f")
+            values.frombytes(row["vector"])
+            vectors.append((row["uuid"], values))
+        return vectors
+
+    def _vector_rank(self, kind: str, graph_id: str, text: str, top_n: int) -> List[str]:
+        if not self._embeddings_enabled():
+            return []
+        vectors = self._load_vectors(kind, graph_id)
+        if not vectors:
+            return []
+        try:
+            query_vector = self._embed_texts([text])[0]
+        except Exception as error:
+            logger.warning(f"query embedding 失败，退化为 FTS：{error}")
+            return []
+        scored = [
+            (self._cosine(query_vector, vector), item_uuid)
+            for item_uuid, vector in vectors
+        ]
+        scored.sort(key=lambda pair: pair[0], reverse=True)
+        return [item_uuid for score, item_uuid in scored[:top_n] if score > 0.0]
+
+    @staticmethod
+    def _rrf(*rankings: List[str], k: int = 60) -> List[str]:
+        scores: Dict[str, float] = {}
+        for ranking in rankings:
+            for rank, item_uuid in enumerate(ranking, start=1):
+                scores[item_uuid] = scores.get(item_uuid, 0.0) + 1.0 / (k + rank)
+        return sorted(scores, key=lambda item_uuid: -scores[item_uuid])
+
+    @staticmethod
+    def _cosine(left: Any, right: Any) -> float:
+        if len(left) != len(right):
+            return 0.0
+        dot = sum(a * b for a, b in zip(left, right))
+        norm_left = math.sqrt(sum(a * a for a in left))
+        norm_right = math.sqrt(sum(b * b for b in right))
+        if norm_left == 0.0 or norm_right == 0.0:
+            return 0.0
+        return dot / (norm_left * norm_right)
 
     # ------------------------------------------------------------------- 批处理
     def create_batch(self, *, metadata: Dict[str, Any]) -> Any:
@@ -677,7 +835,8 @@ class LocalGraphStore:
         except Exception as error:
             logger.error(f"episode 抽取失败 {episode_uuid[:8]}: {error}")
             return False
-        self._merge_extraction(graph_id, result)
+        pending = self._merge_extraction(graph_id, result)
+        self._refresh_embeddings(pending)
         with self._lock, self._conn:
             self._conn.execute(
                 "UPDATE episodes SET processed=1 WHERE uuid=?", (episode_uuid,)
@@ -711,10 +870,12 @@ class LocalGraphStore:
                 "UPDATE batches SET status=? WHERE batch_id=?", (status, batch_id)
             )
 
-    def _merge_extraction(self, graph_id: str, result: Dict[str, Any]) -> None:
+    def _merge_extraction(self, graph_id: str, result: Dict[str, Any]) -> List[tuple]:
+        """写入实体/关系，返回待写入向量的 (kind, uuid, text) 列表。"""
         entities = result.get("entities") or []
         edges = result.get("edges") or []
         now = _now()
+        pending: List[tuple] = []
         with self._lock, self._conn:
             resolved: Dict[str, str] = {}
             for entity in entities:
@@ -732,6 +893,7 @@ class LocalGraphStore:
                     graph_id, name, etype, summary, attributes, now
                 )
                 resolved[_norm(name)] = node_uuid
+                pending.append(("node", node_uuid, f"{name}\n{summary}"))
             for edge in edges:
                 if not isinstance(edge, dict):
                     continue
@@ -747,9 +909,11 @@ class LocalGraphStore:
                 target_uuid = resolved.get(_norm(target_name)) or self._ensure_node(
                     graph_id, target_name, now
                 )
-                self._upsert_edge(
+                edge_uuid = self._upsert_edge(
                     graph_id, edge_type, fact, source_uuid, target_uuid, now
                 )
+                pending.append(("edge", edge_uuid, f"{edge_type}\n{fact}"))
+        return pending
 
     def _upsert_node(
         self,
@@ -818,7 +982,7 @@ class LocalGraphStore:
         source_uuid: str,
         target_uuid: str,
         now: str,
-    ) -> None:
+    ) -> str:
         row = self._conn.execute(
             "SELECT uuid, fact FROM edges WHERE graph_id=? AND source_node_uuid=?"
             " AND target_node_uuid=? AND name=?",
@@ -832,7 +996,7 @@ class LocalGraphStore:
                 (edge_uuid, graph_id, name, fact, source_uuid, target_uuid, now, now),
             )
             self._index_edge(edge_uuid, name, fact)
-            return
+            return edge_uuid
         merged_fact = row["fact"] or ""
         if fact and fact != merged_fact and fact not in merged_fact:
             merged_fact = f"{merged_fact}；{fact}" if merged_fact else fact
@@ -840,6 +1004,7 @@ class LocalGraphStore:
             "UPDATE edges SET fact=?, valid_at=? WHERE uuid=?", (merged_fact, now, row["uuid"])
         )
         self._index_edge(row["uuid"], name, merged_fact)
+        return row["uuid"]
 
     def _index_node(self, node_uuid: str, name: str, summary: str) -> None:
         self._conn.execute("DELETE FROM nodes_fts WHERE uuid=?", (node_uuid,))
