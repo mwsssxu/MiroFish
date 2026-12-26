@@ -27,10 +27,14 @@ _PROCESS_ZEP_API_KEY = os.environ.get("ZEP_API_KEY", "").strip()
 from zep_cloud import BatchAddItem
 from zep_cloud.types import SearchFilters
 
+from app.config import Config
 from app.services.graph_builder import BatchSubmission, GraphBuilderService
 from app.services.zep_entity_reader import ZepEntityReader
 from app.services.zep_graph_memory_updater import AgentActivity, ZepGraphMemoryUpdater
 from app.utils.zep_paging import fetch_all_edges, fetch_all_nodes
+
+# 默认后端已切到 local（P6）；本脚本专门验收 Zep Cloud，显式锁定 zep 后端。
+Config.GRAPH_BACKEND = "zep"
 
 # Keep later code that consults os.environ consistent with the captured value.
 # All Cloud clients in this script also receive the key explicitly.

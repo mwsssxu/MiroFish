@@ -262,3 +262,34 @@ def test_config_validate_local_backend_needs_no_zep_key(monkeypatch):
     monkeypatch.delenv("ZEP_API_URL", raising=False)
 
     assert Config.validate() == []
+
+
+def test_long_natural_language_query_falls_back_to_mentioned_entity(store):
+    """无向量时的兜底：「关于X的所有信息…」这类长查询按名字出现在查询里的节点召回。"""
+    _seed_graph(store)
+    store.add_episode(
+        graph_id="g1", data="周岚担任澜舟科技首席执行官。",
+        created_at="2026-01-05T09:00:00+00:00", source_description="sim", metadata={},
+    )
+    assert store.wait_idle(timeout=10)
+
+    query = "关于周岚的所有信息、活动、事件、关系和背景"
+    edges = store.search(graph_id="g1", query=query, limit=5, scope="edges", reranker="rrf")
+    nodes = store.search(graph_id="g1", query=query, limit=5, scope="nodes", reranker="rrf")
+
+    assert [edge.name for edge in edges.edges] == ["CEO_OF"]
+    assert [node.name for node in nodes.nodes] == ["周岚"]
+
+
+def test_unrelated_long_query_still_returns_nothing(store):
+    _seed_graph(store)
+    store.add_episode(
+        graph_id="g1", data="周岚担任澜舟科技首席执行官。",
+        created_at="2026-01-05T09:00:00+00:00", source_description="sim", metadata={},
+    )
+    assert store.wait_idle(timeout=10)
+
+    result = store.search(graph_id="g1", query="关于火星殖民计划的全部资料",
+                          limit=5, scope="both", reranker="rrf")
+
+    assert result.edges == [] and result.nodes == []

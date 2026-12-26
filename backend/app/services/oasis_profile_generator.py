@@ -27,7 +27,7 @@ from ..utils.zep import (
     normalize_zep_search_query,
 )
 from .zep_entity_reader import EntityNode, ZepEntityReader
-from .graph_store import GraphStore, graph_store_for
+from .graph_store import GraphStore, create_backend_client, graph_store_for
 
 logger = get_logger('mirofish.oasis_profile')
 
@@ -261,21 +261,24 @@ class OasisProfileGenerator:
             base_url=self.base_url
         )
         
-        # Zep客户端用于检索丰富上下文
+        # 图谱客户端用于检索丰富上下文（local 后端无需 Zep 客户端）
         self.zep_api_key = zep_api_key or Config.ZEP_API_KEY
         self.zep_client = None
         self.graph_id = graph_id
-        
-        if self.zep_api_key:
-            try:
-                self.zep_client = get_zep_client(self.zep_api_key)
-            except Exception as e:
-                logger.warning(f"Zep客户端初始化失败: {e}")
+
+        try:
+            self.zep_client = create_backend_client(self.zep_api_key, get_zep_client)
+        except Exception as e:
+            logger.warning(f"Zep客户端初始化失败: {e}")
 
     @property
     def zep_store(self) -> GraphStore:
         """图谱访问统一走 GraphStore；zep_client 仍可注入（测试/旧代码）。"""
         return graph_store_for(self.zep_client)
+
+    def _graph_search_enabled(self) -> bool:
+        """local 后端无需 Zep 客户端；zep 后端必须已初始化客户端。"""
+        return Config.GRAPH_BACKEND == "local" or self.zep_client is not None
     
     def generate_profile_from_entity(
         self, 
@@ -366,7 +369,7 @@ class OasisProfileGenerator:
         """
         import concurrent.futures
         
-        if not self.zep_client:
+        if not self._graph_search_enabled():
             return {"facts": [], "node_summaries": [], "context": ""}
         
         entity_name = entity.name

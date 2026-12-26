@@ -48,9 +48,9 @@ class Config:
     # Zep配置
     ZEP_API_KEY = os.environ.get('ZEP_API_KEY')
 
-    # 图谱后端（zep=Zep Cloud；local=本地 SQLite + FTS5）
-    SUPPORTED_GRAPH_BACKENDS = ('zep', 'local')
-    GRAPH_BACKEND = (os.environ.get('GRAPH_BACKEND') or 'zep').strip().lower()
+    # 图谱后端：local=本地 SQLite + FTS5 + 向量（默认，无需 ZEP_API_KEY）；zep=Zep Cloud
+    SUPPORTED_GRAPH_BACKENDS = ('local', 'zep')
+    GRAPH_BACKEND = (os.environ.get('GRAPH_BACKEND') or 'local').strip().lower()
     
     # 文件上传配置
     MAX_CONTENT_LENGTH = 50 * 1024 * 1024  # 50MB

@@ -531,6 +531,35 @@ class LocalGraphStore:
                 " ORDER BY created_at DESC LIMIT ?",
                 (graph_id, pattern, pattern, limit),
             ).fetchall()
+        if rows:
+            return [row["uuid"] for row in rows]
+        return self._mention_fallback(kind, graph_id, text, limit)
+
+    def _mention_fallback(self, kind: str, graph_id: str, text: str, limit: int) -> List[str]:
+        """长自然语言查询（如「关于X的所有信息…」）在 FTS/LIKE 全落空时的兜底：
+
+        找名字直接出现在查询里的节点（长的优先）；查边时返回这些节点的关联边。
+        """
+        with self._lock:
+            node_rows = self._conn.execute(
+                "SELECT uuid, name FROM nodes WHERE graph_id=?", (graph_id,)
+            ).fetchall()
+        mentioned = sorted(
+            (row for row in node_rows if row["name"] and row["name"] in text),
+            key=lambda row: len(row["name"]),
+            reverse=True,
+        )
+        hits = [row["uuid"] for row in mentioned][:limit]
+        if kind == "nodes" or not hits:
+            return hits if kind == "nodes" else []
+        placeholders = ",".join("?" * len(hits))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT uuid FROM edges WHERE graph_id=?"
+                f" AND (source_node_uuid IN ({placeholders}) OR target_node_uuid IN ({placeholders}))"
+                " LIMIT ?",
+                (graph_id, *hits, *hits, limit),
+            ).fetchall()
         return [row["uuid"] for row in rows]
 
     # ------------------------------------------------------------------ 向量

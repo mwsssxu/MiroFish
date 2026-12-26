@@ -122,9 +122,13 @@ LLM_API_KEY=your_api_key
 LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 LLM_MODEL_NAME=qwen-plus
 
-# Zep Cloud 配置
-# 每月免费额度即可支撑简单使用：https://app.getzep.com/
-ZEP_API_KEY=your_zep_api_key
+# 图谱后端（默认 local：本地 SQLite + FTS5 + 向量，数据不出域，无需 ZEP_API_KEY）
+# 可选：配置 embedding / rerank 模型启用混合检索与 cross-encoder 精排（不配则仅 FTS5）
+# EMBEDDING_MODEL=text-embedding-v3
+# RERANK_MODEL=qwen3-rerank
+# 如需改用 Zep Cloud：设置 GRAPH_BACKEND=zep 并填写 ZEP_API_KEY
+# GRAPH_BACKEND=zep
+# ZEP_API_KEY=your_zep_api_key
 ```
 
 #### 2. 安装依赖

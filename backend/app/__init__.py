@@ -74,6 +74,7 @@ def create_app(config_class=Config):
         return {'status': 'ok', 'service': 'MiroFish Backend'}
     
     if should_log_startup:
+        logger.info(f"图谱后端: {Config.GRAPH_BACKEND}（local=SQLite+FTS5+向量；zep=Zep Cloud）")
         logger.info("MiroFish Backend 启动完成")
     
     return app

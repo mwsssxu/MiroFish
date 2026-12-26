@@ -122,9 +122,13 @@ LLM_API_KEY=your_api_key
 LLM_BASE_URL=https://dashscope.aliyuncs.com/compatible-mode/v1
 LLM_MODEL_NAME=qwen-plus
 
-# Zep Cloud Configuration
-# Free monthly quota is sufficient for simple usage: https://app.getzep.com/
-ZEP_API_KEY=your_zep_api_key
+# Graph backend (default local: SQLite + FTS5 + vectors, data stays on your machine, no ZEP_API_KEY needed)
+# Optional: configure embedding / rerank models for hybrid retrieval + cross-encoder reranking (FTS5 only otherwise)
+# EMBEDDING_MODEL=text-embedding-v3
+# RERANK_MODEL=qwen3-rerank
+# To switch back to Zep Cloud: set GRAPH_BACKEND=zep and provide ZEP_API_KEY
+# GRAPH_BACKEND=zep
+# ZEP_API_KEY=your_zep_api_key
 ```
 
 #### 2. Install Dependencies
