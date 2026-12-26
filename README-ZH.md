@@ -131,6 +131,8 @@ LLM_MODEL_NAME=qwen-plus
 # ZEP_API_KEY=your_zep_api_key
 ```
 
+> 本地图谱后端的架构与实现细节见 [`docs/LOCAL_GRAPH_BACKEND.md`](docs/LOCAL_GRAPH_BACKEND.md)。
+
 #### 2. 安装依赖
 
 ```bash

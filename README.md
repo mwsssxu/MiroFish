@@ -131,6 +131,8 @@ LLM_MODEL_NAME=qwen-plus
 # ZEP_API_KEY=your_zep_api_key
 ```
 
+> Architecture and implementation notes for the local graph backend: [`docs/LOCAL_GRAPH_BACKEND.md`](docs/LOCAL_GRAPH_BACKEND.md).
+
 #### 2. Install Dependencies
 
 ```bash
