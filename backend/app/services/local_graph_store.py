@@ -1,7 +1,9 @@
-"""SQLite + FTS5 的本地 GraphStore 实现（P1）。
+"""SQLite + FTS5 的本地 GraphStore 实现（P1–P3）。
 
-表：graphs / nodes / edges / episodes / batches / batch_items + 两张 FTS5 索引表。
-检索：FTS5 trigram（≥3 字）+ LIKE 兜底（短词/无命中）；中文分词交给 trigram。
+表：graphs / nodes / edges / episodes / batches / batch_items
+    + nodes_fts / edges_fts（FTS5 trigram）+ node_embeddings / edge_embeddings。
+检索：FTS5（≥3 字）+ LIKE 兜底 → 向量余弦 → RRF 融合 →（可选）cross-encoder 精排；
+      embedding / rerank 都是可注入 callable，默认走 OpenAI 兼容网关，失败只降级不阻塞。
 抽取：episode 文本 → LLM（LLMClient.chat_json）→ 实体/关系 → 按 (graph_id, type, name)
       消解合并；写入与抽取在后台 worker 线程执行，接口语义对齐 Zep 的异步模型。
 """
@@ -21,6 +23,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from queue import Empty, Queue
 from typing import Any, Callable, Dict, List, Optional
+
+import httpx
 
 from ..config import Config
 from ..utils.logger import get_logger
@@ -104,6 +108,7 @@ CREATE TABLE IF NOT EXISTS edge_embeddings (
 """
 
 TERMINAL_BATCH_STATES = {"succeeded", "partial", "failed"}
+RERANK_TIMEOUT_SECONDS = 30.0
 
 
 def _now() -> str:
@@ -206,6 +211,7 @@ class LocalGraphStore:
         llm_client: Any = None,
         extractor: Optional[Callable[[Dict[str, Any], str], Dict[str, Any]]] = None,
         embedder: Optional[Callable[[List[str]], List[List[float]]]] = None,
+        reranker: Optional[Callable[[str, List[str]], List[float]]] = None,
     ):
         self.db_path = str(db_path or Config.GRAPH_DB_PATH)
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -213,6 +219,7 @@ class LocalGraphStore:
         self._llm_client = llm_client
         self._extractor = extractor
         self._embedder = embedder
+        self._reranker = reranker
         self._embedding_client_instance = None
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
@@ -453,13 +460,15 @@ class LocalGraphStore:
         if not text:
             return LocalSearchResult(edges=edges, nodes=nodes)
         if scope in ("edges", "both"):
-            edges = self._search_edges(graph_id, text, limit)
+            edges = self._search_edges(graph_id, text, limit, reranker)
         if scope in ("nodes", "both"):
-            nodes = self._search_nodes(graph_id, text, limit)
+            nodes = self._search_nodes(graph_id, text, limit, reranker)
         return LocalSearchResult(edges=edges, nodes=nodes)
 
-    def _search_nodes(self, graph_id: str, text: str, limit: int) -> List[LocalNode]:
-        uuids = self._hybrid_uuids("nodes", graph_id, text, limit)
+    def _search_nodes(
+        self, graph_id: str, text: str, limit: int, reranker: str = "cross_encoder"
+    ) -> List[LocalNode]:
+        uuids = self._ranked_uuids("nodes", graph_id, text, limit, reranker)
         if not uuids:
             return []
         with self._lock:
@@ -471,8 +480,10 @@ class LocalGraphStore:
         by_uuid = {row["uuid"]: self._node_from_row(row) for row in rows}
         return [by_uuid[u] for u in uuids if u in by_uuid]
 
-    def _search_edges(self, graph_id: str, text: str, limit: int) -> List[LocalEdge]:
-        uuids = self._hybrid_uuids("edges", graph_id, text, limit)
+    def _search_edges(
+        self, graph_id: str, text: str, limit: int, reranker: str = "cross_encoder"
+    ) -> List[LocalEdge]:
+        uuids = self._ranked_uuids("edges", graph_id, text, limit, reranker)
         if not uuids:
             return []
         with self._lock:
@@ -483,12 +494,17 @@ class LocalGraphStore:
         by_uuid = {row["uuid"]: self._edge_from_row(row) for row in rows}
         return [by_uuid[u] for u in uuids if u in by_uuid]
 
-    def _hybrid_uuids(self, kind: str, graph_id: str, text: str, limit: int) -> List[str]:
-        """FTS5（BM25）与向量余弦两路召回，RRF 融合。向量不可用时退化为纯 FTS/LIKE。"""
+    def _ranked_uuids(
+        self, kind: str, graph_id: str, text: str, limit: int, reranker: str
+    ) -> List[str]:
+        """FTS5（BM25）+ 向量余弦两路召回 → RRF 融合 →（可选）cross-encoder 精排。"""
         pool = max(limit * 3, 20)
         lexical = self._fts_or_like(kind, graph_id, text, pool)
         semantic = self._vector_rank(kind, graph_id, text, pool)
-        return self._rrf(lexical, semantic)[:limit]
+        fused = self._rrf(lexical, semantic)[:pool]
+        if not fused or reranker == "rrf" or not self._rerank_enabled():
+            return fused[:limit]
+        return self._rerank_uuids(kind, text, fused, limit)
 
     def _fts_or_like(self, kind: str, graph_id: str, text: str, limit: int) -> List[str]:
         table, text_col = ("nodes", "summary") if kind == "nodes" else ("edges", "fact")
@@ -644,6 +660,60 @@ class LocalGraphStore:
         if norm_left == 0.0 or norm_right == 0.0:
             return 0.0
         return dot / (norm_left * norm_right)
+
+    # ------------------------------------------------------------------ 重排
+    def _rerank_enabled(self) -> bool:
+        return self._reranker is not None or bool(Config.RERANK_MODEL)
+
+    def _rerank_scores(self, query: str, documents: List[str]) -> List[float]:
+        if not documents:
+            return []
+        if self._reranker is not None:
+            return [float(score) for score in self._reranker(query, documents)]
+        if not Config.RERANK_MODEL:
+            return []
+        response = httpx.post(
+            f"{Config.RERANK_BASE_URL.rstrip('/')}/rerank",
+            headers={"Authorization": f"Bearer {Config.RERANK_API_KEY or ''}"},
+            json={"model": Config.RERANK_MODEL, "query": query, "documents": documents},
+            timeout=RERANK_TIMEOUT_SECONDS,
+        )
+        response.raise_for_status()
+        return self._rerank_scores_from_payload(response.json(), len(documents))
+
+    @staticmethod
+    def _rerank_scores_from_payload(payload: Dict[str, Any], count: int) -> List[float]:
+        """把 {results:[{index, relevance_score}]} 还原成与 documents 同序的分数。"""
+        scores = [0.0] * count
+        for item in payload.get("results") or []:
+            index = item.get("index")
+            if isinstance(index, int) and 0 <= index < count:
+                scores[index] = float(item.get("relevance_score") or 0.0)
+        return scores
+
+    def _candidate_texts(self, kind: str, uuids: List[str]) -> Dict[str, str]:
+        table, text_col = ("nodes", "summary") if kind == "nodes" else ("edges", "fact")
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT uuid, name, {text_col} AS body FROM {table}"
+                f" WHERE uuid IN ({','.join('?' * len(uuids))})",
+                uuids,
+            ).fetchall()
+        return {row["uuid"]: f"{row['name']}\n{row['body'] or ''}" for row in rows}
+
+    def _rerank_uuids(self, kind: str, text: str, uuids: List[str], limit: int) -> List[str]:
+        texts = self._candidate_texts(kind, uuids)
+        documents = [texts.get(item_uuid, "") for item_uuid in uuids]
+        try:
+            scores = self._rerank_scores(text, documents)
+        except Exception as error:
+            logger.warning(f"rerank 失败，退化为 RRF 顺序：{error}")
+            return uuids[:limit]
+        if len(scores) != len(uuids):
+            logger.warning("rerank 返回条数与候选数不一致，退化为 RRF 顺序")
+            return uuids[:limit]
+        ranked = sorted(zip(uuids, scores), key=lambda pair: pair[1], reverse=True)
+        return [item_uuid for item_uuid, _ in ranked[:limit]]
 
     # ------------------------------------------------------------------- 批处理
     def create_batch(self, *, metadata: Dict[str, Any]) -> Any:

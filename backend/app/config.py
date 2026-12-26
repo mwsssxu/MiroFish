@@ -37,6 +37,13 @@ class Config:
     EMBEDDING_BASE_URL = os.environ.get('EMBEDDING_BASE_URL') or os.environ.get(
         'LLM_BASE_URL', 'https://api.openai.com/v1'
     )
+
+    # 可选：cross-encoder 重排模型（配置后 local 后端对候选精排；留空则仅 RRF）
+    RERANK_MODEL = (os.environ.get('RERANK_MODEL') or '').strip()
+    RERANK_API_KEY = os.environ.get('RERANK_API_KEY') or os.environ.get('LLM_API_KEY')
+    RERANK_BASE_URL = os.environ.get('RERANK_BASE_URL') or os.environ.get(
+        'LLM_BASE_URL', 'https://api.openai.com/v1'
+    )
     
     # Zep配置
     ZEP_API_KEY = os.environ.get('ZEP_API_KEY')
