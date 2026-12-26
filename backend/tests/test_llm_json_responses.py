@@ -257,3 +257,34 @@ def test_chat_json_reports_missing_choices_without_retrying_forever():
         )
 
     assert len(sequence.calls) == 2
+
+
+def test_llm_client_forwards_configured_reasoning_effort():
+    sequence = CompletionSequence(_response('{"ok": true}'))
+    client = _client_for(sequence)
+    client.reasoning_effort = "none"
+
+    client.chat_json(messages=[{"role": "user", "content": "Return JSON"}])
+
+    assert sequence.calls[0]["reasoning_effort"] == "none"
+
+
+def test_llm_client_omits_reasoning_effort_when_unset():
+    sequence = CompletionSequence(_response('{"ok": true}'))
+    client = _client_for(sequence)
+
+    client.chat_json(messages=[{"role": "user", "content": "Return JSON"}])
+
+    assert "reasoning_effort" not in sequence.calls[0]
+
+
+def test_llm_client_init_reads_reasoning_effort_from_config(monkeypatch):
+    monkeypatch.setattr("app.utils.llm_client.Config.LLM_REASONING_EFFORT", "none")
+
+    client = LLMClient(
+        api_key="test-key",
+        base_url="http://localhost:1/v1",
+        model="compatible-model",
+    )
+
+    assert client.reasoning_effort == "none"

@@ -74,6 +74,33 @@ def test_legacy_model_preserves_original_request_shape():
     ]
 
 
+def test_reasoning_effort_is_forwarded_when_configured():
+    recorder = CompletionRecorder()
+    messages = [{"role": "user", "content": "hello"}]
+
+    create_chat_completion(
+        client_for(recorder),
+        model="deepseek-v4.1-flash-new",
+        messages=messages,
+        max_tokens=456,
+        reasoning_effort="none",
+    )
+
+    assert recorder.calls[0]["reasoning_effort"] == "none"
+
+
+def test_reasoning_effort_is_omitted_by_default():
+    recorder = CompletionRecorder()
+
+    create_chat_completion(
+        client_for(recorder),
+        model="deepseek-v4.1-flash-new",
+        messages=[{"role": "user", "content": "hello"}],
+    )
+
+    assert "reasoning_effort" not in recorder.calls[0]
+
+
 def test_provider_error_is_propagated_without_guessing_or_retrying():
     provider_error = RuntimeError("unsupported max_tokens due to a server outage")
     recorder = CompletionRecorder(error=provider_error)
